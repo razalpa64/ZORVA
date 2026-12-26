@@ -633,3 +633,65 @@ on conflict (name) do nothing;
 
 -- Grant service role full access (needed for admin operations & provisioning).
 -- The service-role key is used ONLY server-side, never in the browser.
+
+-- ---------------------------------------------------------------------
+-- 11. ZORVA ADDITIONS — signup trigger + admin write policies
+--     (kept in sync with sql/zorva-setup.sql, the one-file setup;
+--      prefer running zorva-setup.sql on a fresh project)
+-- ---------------------------------------------------------------------
+
+create or replace function public.handle_new_user()
+returns trigger language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_username text := new.raw_user_meta_data ->> 'username';
+  v_name text := new.raw_user_meta_data ->> 'display_name';
+begin
+  if v_username is null or btrim(v_username) = '' then
+    v_username := split_part(new.email, '@', 1);
+  end if;
+  insert into public.profiles (id, username, display_name, onboarding_completed)
+  values (new.id, v_username, coalesce(v_name, v_username), false)
+  on conflict (id) do nothing;
+  insert into public.user_roles (user_id, role)
+  values (new.id, 'user')
+  on conflict (user_id, role) do nothing;
+  return new;
+end; $$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- Admins manage the catalog; everyone else keeps the read/self policies above.
+drop policy if exists "titles_admin_all" on public.titles;
+create policy "titles_admin_all" on public.titles
+  using (public.is_admin()) with check (public.is_admin());
+drop policy if exists "series_admin_all" on public.series;
+create policy "series_admin_all" on public.series
+  using (public.is_admin()) with check (public.is_admin());
+drop policy if exists "issues_admin_all" on public.issues;
+create policy "issues_admin_all" on public.issues
+  using (public.is_admin()) with check (public.is_admin());
+
+do $$
+declare t text;
+begin
+  for t in select unnest(array[
+    'publishers','franchises','genres','keywords','creators','characters',
+    'title_genres','series_genres','issue_genres','title_keywords',
+    'issue_creators','issue_characters','cover_assets','file_assets'
+  ])
+  loop
+    execute format('drop policy if exists %I on public.%I', t || '_admin_all', t);
+    execute format(
+      'create policy %I on public.%I using (public.is_admin()) with check (public.is_admin())',
+      t || '_admin_all', t);
+  end loop;
+end; $$;
+
+-- resolve_username_auth must be callable before login (anon role).
+grant execute on function public.resolve_username_auth(text) to anon;
+grant execute on function public.is_admin() to anon, authenticated;

@@ -1,13 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { Eye, EyeOff, LogIn, ArrowRight } from "lucide-react";
+import { ArrowRight, Eye, EyeOff } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
-import { readCookie } from "../lib/data";
+import { readCookie, writeCookie } from "../lib/data";
+import { requestPasswordReset } from "../lib/auth";
+import AuthVisual from "../components/AuthVisual";
 
 /**
- * The single login page for everyone — users and administrators alike.
- * There is no admin button, no admin registration, no mention of admin
- * privileges. Authorization is decided server-side after authentication.
+ * The single login page for everyone — readers and administrators alike.
+ * There is no admin button and no mention of admin privileges; the
+ * server-verified role (from the database) decides the destination.
  */
 export default function Login() {
   const { signIn } = useAuth();
@@ -17,7 +19,13 @@ export default function Login() {
   const [show, setShow] = useState(false);
   const [remember, setRemember] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const remembered = readCookie("zorva:remember") || readCookie("folio:remember");
+    if (remembered) setUsername(remembered);
+  }, []);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,34 +37,42 @@ export default function Login() {
       setError(res.error || "Invalid username or password.");
       return;
     }
-    // Remember-me toggles cookie retention.
-    if (remember) {
-      const { writeCookie } = await import("../lib/data");
-      writeCookie("folio:remember", username.trim(), 30);
-    }
-    // Server-verified role determines destination.
+    if (remember) writeCookie("zorva:remember", username.trim(), 30);
     const u = res.user!;
-    navigate(u.role === "admin" && !u.onboardingCompleted ? "/admin" : u.role === "admin" ? "/admin" : "/");
+    if (u.role === "admin") navigate("/admin", { replace: true });
+    else if (!u.onboardingCompleted) navigate("/onboarding", { replace: true });
+    else navigate("/", { replace: true });
   };
 
   return (
     <div className="auth-shell">
-      <div className="auth-visual">
-        <img src="/login-hero.jpg" alt="" className="auth-hero" />
-        <div className="auth-visual-grain" />
-        <div className="auth-brand">
-          <span className="auth-brand-mark">Folio</span>
-        </div>
-        <blockquote className="auth-quote">
-          “Every page turn should feel like opening a real book.”
-        </blockquote>
-      </div>
+      <AuthVisual
+        title={
+          <>
+            Welcome
+            <br />
+            back<span className="serif-it">.</span>
+          </>
+        }
+        quote={
+          <>
+            “Every page turn should feel like{" "}
+            <span className="serif-it">opening a real book</span> — spine, shadow
+            and all.”
+          </>
+        }
+        sticker="Pick up where you left off"
+      />
 
       <div className="auth-panel">
         <div className="auth-form-wrap">
           <div className="auth-head">
-            <h1 className="display">Welcome back</h1>
-            <p className="auth-sub">Sign in to return to your shelf.</p>
+            <h1>
+              Sign in<span style={{ color: "var(--accent)" }}>✳</span>
+            </h1>
+            <p className="auth-sub">
+              Use your username and password to return to your shelf.
+            </p>
           </div>
 
           <form onSubmit={submit} className="auth-form" noValidate>
@@ -104,12 +120,35 @@ export default function Login() {
                 />
                 <span>Remember me</span>
               </label>
-              <a className="auth-link" href="#forgot" onClick={(e) => e.preventDefault()}>
+              <button
+                type="button"
+                className="auth-link"
+                style={{ background: "none", border: "none", padding: 0, font: "inherit" }}
+                onClick={async () => {
+                  if (!username.trim()) {
+                    setError("Type your username above first, then tap “Forgot password?”.");
+                    return;
+                  }
+                  await requestPasswordReset(username);
+                  setNotice(
+                    "If that username has an account, a password-reset link is on its way."
+                  );
+                }}
+              >
                 Forgot password?
-              </a>
+              </button>
             </div>
 
-            {error && <div className="auth-error">{error}</div>}
+            {error && (
+              <div className="auth-error" role="alert">
+                {error}
+              </div>
+            )}
+            {notice && (
+              <div className="auth-error is-ok" role="status">
+                {notice}
+              </div>
+            )}
 
             <button type="submit" className="auth-submit" disabled={busy}>
               {busy ? "Signing in…" : "Sign in"}
@@ -118,18 +157,16 @@ export default function Login() {
           </form>
 
           <p className="auth-foot">
-            New to Folio?{" "}
+            New to ZORVA?{" "}
             <Link to="/register" className="auth-link">
               Create an account
             </Link>
+          </p>
+          <p className="auth-fineprint">
+            Secured by Supabase Auth · Row-level security on every table
           </p>
         </div>
       </div>
     </div>
   );
-}
-
-// Re-exported helper used by Register to pre-fill a remembered username.
-export function rememberedUsername(): string {
-  return readCookie("folio:remember") || "";
 }

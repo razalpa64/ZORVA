@@ -1,155 +1,159 @@
-# Folio — Digital Comic Reader
+# ZORVA — Read it like a book ✳
 
-A premium digital comic reading platform whose identity is a realistic
-physical-book reading experience. This repository now includes the full
-platform: the reader engine, a Supabase-backed auth + personalization
-system, a hidden secure admin area, and an advanced comic catalog
-(franchise → title hub → series/run → issue → file asset).
+A comic reading room with a real physical-book page-turn engine — curved
+spine, artwork on both sides of every turn, moving shadows — wrapped in an
+editorial, studio-style interface: warm cream paper, hard ink borders,
+massive grotesque type, sticker badges, marquee tickers and scroll-reveal
+motion.
+
+**No fake content.** The catalog ships empty. Whatever appears in the
+library is real: published by an admin into Supabase, or opened from your
+own PDF / CBZ / CBR files on your device.
 
 ## Stack
 
-- React 18 + TypeScript + Vite 6
-- Tailwind CSS v4 (design system: warm ivory + deep charcoal + muted ochre)
-- `@supabase/supabase-js` for auth + Postgres (with a local IndexedDB
-  fallback so the app runs without a backend configured)
-- `react-router-dom` for routing
-- pdf.js (PDF), node-unrar-js (CBR), JSZip (CBZ) for the reading pipeline
-- Google Drive for comic file storage (backend-proxied, never raw share links)
+- React 18 + TypeScript + **Vite 6** (this is a Vite SPA — *not* Next.js,
+  so `@supabase/ssr` / Next middleware helpers do not apply; the correct
+  browser integration is `@supabase/supabase-js`, already in `package.json`)
+- Tailwind CSS v4 design tokens + a handcrafted editorial stylesheet
+- `@supabase/supabase-js` for Auth + Postgres (Row Level Security)
+- pdf.js (PDF), node-unrar-js (CBR), JSZip (CBZ) reading pipeline
+- Google Drive for catalog comic files (backend-proxied, never raw links)
 
 ## Getting started
 
 ```bash
 npm install
-npm run dev      # http://localhost:5173
-npm run build    # type-check + production build
+cp .env.example .env.local   # fill in your Supabase URL + publishable key
+npm run dev                  # http://localhost:5173
+npm run build                # type-check + production build
 ```
 
-The app runs immediately in **local mode** (no Supabase configured):
-register/login works against an IndexedDB store, the seed catalog is
-present, and reading a catalog issue streams the sample PDF so the whole
-pipeline is testable. Set the environment variables below to switch to
-production Supabase.
+Without env vars the app runs in **local mode** (IndexedDB fallback with
+the same auth/personalization surface) so the reader and flows are fully
+testable offline.
 
-## Environment variables
+## 🔐 Connecting Supabase — securely (do these steps in order)
 
-All are optional for local mode. Create a `.env` file (or set them in your
-hosting environment) to enable the production backend.
+> ### ⚠️ First: rotate the secrets you pasted into chat
+> The **secret (service-role) key** and the **database password** were
+> shared in plaintext. Treat both as compromised:
+> 1. Supabase Dashboard → **Project Settings → API** → rotate/regenerate
+>    the secret key.
+> 2. **Project Settings → Database** → reset the database password.
+>
+> Neither value belongs in this repo, in `.env` files committed to git, or
+> in frontend code. The app never needs them.
 
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `VITE_SUPABASE_URL` | Production | Your Supabase project URL. Enables real auth + Postgres. |
-| `VITE_SUPABASE_ANON_KEY` | Production | Supabase anon/public key (safe for the browser). |
-| `VITE_DRIVE_PROXY` | Production | URL of the backend `/api/drive/file` proxy that streams Drive files with secure auth. |
+### Why the publishable key *can* live in the browser
 
-**Never** put the Supabase **service-role key** in the frontend. It is used
-only by a server-side backend (Edge Functions / a Node server) for admin
-provisioning and privileged writes.
+`sb_publishable_…` is public by design: it identifies your project and the
+`anon` role. Real protection comes from **Postgres Row Level Security** —
+every table has RLS enabled, the public can read only `published` catalog
+rows, users can touch only their own private rows, and catalog writes
+require an admin role verified in the database (`is_admin()`).
 
-## Applying the database schema
+### Step 1 — Apply the database setup (once)
 
-The full schema, RLS policies, and security-definer functions live in
-[`sql/schema.sql`](sql/schema.sql). Apply it via the Supabase SQL editor or
-`supabase db push`. It creates:
+1. Open your Supabase project → **SQL Editor** → **New query**.
+2. Paste the contents of [`sql/zorva-setup.sql`](sql/zorva-setup.sql) and **Run**.
+   It is idempotent — safe to re-run. It creates all tables, enables RLS +
+   policies, adds the signup trigger (profile + role per new user), seeds
+   the 9 genres, and deletes any demo titles from earlier builds.
+   (Prefer the classic split-file route? `sql/schema.sql` is kept in sync —
+   run it instead; both paths end at the same schema.)
+3. (Optional, recommended) **Authentication → Providers → Email**: keep
+   “Confirm email” **on** for production. The app handles both modes and
+   tells the user to check their inbox when confirmation is pending.
 
-- `profiles`, `user_roles` (roles: `user`, `admin`)
-- Catalog: `publishers`, `franchises`, `genres`, `titles` (story hub),
-  `series` (publication runs — **separate from titles**), `issues`,
-  `cover_assets`, `file_assets`
-- Relationships: `creators`, `characters`, `keywords`, `story_arcs`,
-  `crossover_events`, `reading_orders`, `related_titles`
-- User data: `user_preferences`, `reading_progress`, `bookmarks`,
-  `favorites`, `collections`, `reading_history`
-- Personalization: `user_activity`, `user_interests`,
-  `user_genre_preferences`
-- `audit_logs`
+### Step 2 — Configure the app
 
-Row Level Security is enabled on every table. Private user data is
-scoped to `auth.uid()`; public catalog tables expose only `status =
-'published'` rows; admin checks use security-definer functions.
+`.env.local` (gitignored — never committed):
 
-## Initial administrator provisioning
+```
+VITE_SUPABASE_URL=https://YOUR-PROJECT-REF.supabase.co
+VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_REPLACE_ME
+# Optional, only once a Drive streaming backend exists:
+# VITE_DRIVE_PROXY=https://your-backend.example.com/api/drive/file
+```
 
-The admin interface is **not advertised** anywhere in the public UI. There
-is no admin login button. An administrator uses the exact same login page
-as everyone else; the backend determines the role.
+### Step 3 — Create your first admin
 
-Provision the first admin **once**, server-side, using the Supabase
-service role (never in the browser):
+Register a normal account through the app first, then in the SQL Editor
+(replace the email, uncomment, run once):
 
 ```sql
--- Run via the Supabase service role after creating the auth account.
 insert into public.profiles (id, username, display_name, onboarding_completed)
-select auth.uid(), '<ADMIN_USERNAME>', 'Administrator', true
-from auth.users where email = '<ADMIN_EMAIL>';
+select id, 'admin', 'Administrator', true
+from auth.users where email = 'YOU@EXAMPLE.COM'
+on conflict (id) do update set onboarding_completed = true;
 
 insert into public.user_roles (user_id, role)
-select auth.uid(), 'admin' from auth.users where email = '<ADMIN_EMAIL>';
+select id, 'admin' from auth.users where email = 'YOU@EXAMPLE.COM'
+on conflict (user_id, role) do nothing;
 ```
 
-Replace `<ADMIN_EMAIL>` / `<ADMIN_USERNAME>` with the provisioned admin's
-real values. Do not commit real credentials. The admin then logs in at the
-normal `/login` page with their username + password and is redirected to
-`/admin` based on the server-verified role.
+Sign in at `/login` — the server-verified role sends you to `/admin`.
+There is **no admin button or admin signup anywhere in the public UI**.
 
-## Authorization model
+## Publishing comics
 
-- **One login page** for all users. No admin button, no admin registration,
-  no mention of admin privileges.
-- **Username-based login**: the backend resolves username → email via the
-  security-definer `resolve_username_auth` RPC, then verifies the password
-  with Supabase Auth. Generic errors prevent account enumeration. The
-  email is never exposed to the client.
-- **Server-verified roles**: `verifyAdmin` / `is_admin()` check the role in
-  the database. The frontend never decides authorization — `localStorage`
-  and cookies are session conveniences, never the source of truth.
-- **Route protection**: `/admin/*` and `/dashboard` are guarded, and the
-  admin panel re-verifies the role on mount. Direct `/admin` access by an
-  ordinary user is redirected; unauthorized API calls are rejected by RLS.
-- **No last-admin self-removal**: the user manager prevents an admin from
-  revoking their own role when they are the final administrator.
+1. Put the comic file in Google Drive; copy its **file ID** (or share URL).
+2. `/admin` → **Titles** → create a title (draft) → **Series** → add a run →
+   **Issues** → create an issue and paste the Drive reference.
+3. Set statuses to **published**. RLS then exposes exactly those rows.
+4. Deploy a small backend proxy and set `VITE_DRIVE_PROXY` so issues can
+   stream: it must authorize server-side (service account), validate the
+   file id against `file_assets`, and stream the bytes. Until then, opened
+   issues show an honest “no file connected / streaming not configured”
+   message instead of placeholder content.
 
-## Personalization engine
+## Reading your own files
 
-- **Activity tracking**: meaningful events (opened, read, completed,
-  favorite, bookmark, collection, search, explored, abandoned, revisited)
-  are batched + debounced (4s flush). Meaningful actions weigh more
-  (completion = 4× a brief open).
-- **Interest profiles**: `user_interests` aggregates per-genre scores with
-  time decay (45-day half-life), so interests evolve and don't lock a user
-  into one genre.
-- **Recommendations**: transparent weighted scoring over genre affinity,
-  franchise affinity, and explicit genre prefs. Excludes completed and
-  favorited titles. Onboarding seeds genre prefs before enough data exists.
-- **Controls**: users can reset their interest profile, clear history, or
-  disable activity-based personalization entirely.
+On Home or Library, **“Open a comic file”** reads a local PDF/CBZ/CBR
+entirely in your browser (nothing is uploaded) and renders it in the same
+book engine.
 
-## Cookie & preference persistence
+## Auth model (unchanged, hardened)
 
-- **Cookies**: browser-level (theme, reading mode, last library view,
-  consent state). Never store passwords, service-role keys, or auth claims.
-- **Supabase**: permanent per-account preferences (`user_preferences`),
-  synced across devices.
-- **Merge on login**: guest cookie preferences are merged into the account
-  without overwriting existing account settings.
-- **Cookie consent**: essential (always on), preferences, and analytics
-  (opt-in). Revisit choices anytime.
+- **One login page** for everyone; role decided server-side after sign-in.
+- **Username login**: `resolve_username_auth` (security-definer RPC)
+  resolves username → email, Supabase Auth verifies the password, errors
+  are generic (no account enumeration). The email is never shown in the UI.
+  Password reset reuses the same resolution and always answers generically.
+- **Sessions** are owned by Supabase Auth (persisted + auto-refreshed);
+  the app re-reads role/profile from Postgres and never trusts
+  `localStorage`/cookies for authorization.
+- **Email-confirmation signups** correctly stay logged-out until confirmed.
 
-## Reader
+## Personalization, preferences, cookies
 
-The physical-book engine (canvas-based open book with a curved spine,
-realistic page-turn that shows real artwork on both sides, moving shadows,
-drag/touch/keyboard) is unchanged and source-agnostic. It reads from either
-a user-imported local file or a Google Drive-backed catalog issue through
-the same `ComicDocument` abstraction. PDF and CBR/CBZ both load efficiently
-with lazy decoding, prefetching, and natural page sorting.
+- Batched activity tracking → time-decayed genre interests → transparent
+  recommendations (no random picks, no fabricated metrics).
+- Per-account preferences sync via `user_preferences`; guests use a
+  `zorva:prefs` cookie merged into the account at login.
+- Cookie consent: essential (always on), preferences, analytics (opt-in).
 
 ## Tests
 
 ```bash
-node tools/test-spread.mjs        # page-turn / spread sequencing (LTR + RTL)
-node tools/test-auth-security.mjs # auth, authorization, personalization
-node tools/verify-pdf.mjs         # PDF pipeline smoke test
-node tools/gen-test-pdf.mjs       # regenerate the sample PDF
+node tools/test-spread.mjs         # page-turn / spread sequencing (LTR + RTL)
+node tools/test-auth-security.mjs  # auth, authorization, personalization
+node tools/verify-pdf.mjs          # PDF pipeline smoke test
+npm run build                      # type-check + production build
 ```
 
-All 28 security/authorization tests and 16 spread-sequencing tests pass.
+## Project layout
+
+```
+index.html                  fonts, title, favicon
+src/lib/supabase.ts         browser client (publishable key only)
+src/lib/store.ts            local IndexedDB fallback + shared types
+src/lib/data.ts             catalog mapping/sync, prefs, activity, interests
+src/lib/auth.ts             username auth, sessions, role verification
+src/components/             Shell, Marquee, Reveal, Reader & chrome
+src/pages/                  Home, Library, TitleDetail, Login, Register,
+                            Onboarding, Dashboard, Admin, readers
+sql/zorva-setup.sql         one-file Supabase setup (run this)
+sql/schema.sql              reference schema (kept in sync)
+```

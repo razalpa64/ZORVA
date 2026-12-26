@@ -1,61 +1,97 @@
-import { Link, useNavigate } from "react-router-dom";
-import { BookOpen, LogIn, User as UserIcon } from "lucide-react";
+import { Link, NavLink, useNavigate } from "react-router-dom";
+import { Asterisk, LogOut, User as UserIcon } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
-import { getPreferences } from "../lib/data";
 import type { ReadingPreferences } from "../lib/data";
 
 /**
- * Public site chrome. The admin interface is deliberately NOT linked here —
- * its existence is not advertised, and access is enforced server-side.
+ * Public site chrome for ZORVA.
+ * The admin interface is deliberately NOT linked here — its existence is
+ * not advertised, and access is enforced server-side (RLS + role checks).
  */
 export default function Shell({
   children,
-  prefs,
 }: {
   children: React.ReactNode;
-  prefs: ReadingPreferences | null;
+  /** Kept for compatibility with App; the public shell uses one editorial theme. */
+  prefs?: ReadingPreferences | null;
 }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
 
-  const theme = prefs?.theme || "charcoal";
-  const isDark = theme === "charcoal" || theme === "black";
+  const linkCls = ({ isActive }: { isActive: boolean }) =>
+    `site-link ${isActive ? "is-active" : ""}`;
 
   return (
-    <div className={`site-shell ${isDark ? "theme-dark" : "theme-light"}`}>
+    <div className="site-shell">
       <header className="site-header">
-        <Link to="/" className="site-brand">
-          <BookOpen size={20} />
-          <span>Folio</span>
+        <Link to="/" className="site-brand" aria-label="ZORVA home">
+          <span className="brand-star">
+            <Asterisk size={26} strokeWidth={2.75} />
+          </span>
+          ZORVA<sup>®</sup>
         </Link>
-        <nav className="site-nav">
-          <Link to="/" className="site-link">Home</Link>
-          <Link to="/library" className="site-link">Library</Link>
+
+        <nav className="site-nav" aria-label="Primary">
+          <NavLink to="/" end className={linkCls}>
+            Home
+          </NavLink>
+          <NavLink to="/library" className={linkCls}>
+            Library
+          </NavLink>
+          {user && (
+            <NavLink to="/dashboard" className={linkCls}>
+              My shelf
+            </NavLink>
+          )}
         </nav>
+
         <div className="site-auth">
           {user ? (
             <>
+              <button className="site-link" onClick={() => navigate("/dashboard")}>
+                <UserIcon size={15} /> {user.username}
+              </button>
               <button
                 className="site-link"
-                onClick={() => navigate("/dashboard")}
+                onClick={async () => {
+                  await logout();
+                  navigate("/login");
+                }}
               >
-                <UserIcon size={16} /> {user.username}
+                <LogOut size={15} /> Sign out
               </button>
-              <button className="site-link" onClick={logout}>Sign out</button>
             </>
           ) : (
             <>
-              <Link to="/login" className="site-link">Sign in</Link>
-              <Link to="/register" className="site-cta">Get started</Link>
+              <Link to="/login" className="site-link">
+                Sign in
+              </Link>
+              <Link to="/register" className="site-cta">
+                Get started
+              </Link>
             </>
           )}
         </div>
       </header>
 
-      <main className="site-main">{children}</main>
+      <main className="site-main">
+        {children}
+        <footer className="home-foot" style={{ maxWidth: 1440, marginInline: "auto", paddingInline: 40 }}>
+          <div className="foot-mark" aria-hidden="true">
+            Zorva<span style={{ color: "var(--accent)", WebkitTextStroke: "0px" }}>✳</span>
+          </div>
+          <div className="home-foot-row">
+            <Link to="/library" className="home-foot-link">
+              Full library
+            </Link>
+            <span className="home-foot-sep">·</span>
+            <Link to={user ? "/dashboard" : "/login"} className="home-foot-link">
+              {user ? "Your shelf" : "Sign in"}
+            </Link>
+            <span className="home-foot-note">Real page turns — no funny business</span>
+          </div>
+        </footer>
+      </main>
     </div>
   );
 }
-
-// Re-export for convenience so preference consumers can read stored prefs.
-export { getPreferences };

@@ -103,7 +103,7 @@ export default function Dashboard() {
 
       <main className="dash-main">
         <h1 className="display dash-title">
-          {tab === "overview" ? "Your reading headquarters" : capitalize(tab)}
+          {tab === "overview" ? "Your reading shelf" : capitalize(tab)}
         </h1>
 
         {tab === "overview" && (
@@ -402,9 +402,18 @@ function SecurityPanel({
     const pErr = validatePassword(newPw);
     if (pErr) return setMsg({ type: "err", text: pErr });
     if (newPw !== confirmPw) return setMsg({ type: "err", text: "Passwords do not match." });
-    // Real password change goes through Supabase Auth (updateUser). The local
-    // store is read-only here; in production this is a server call.
-    setMsg({ type: "ok", text: "Password change is handled by Supabase Auth on the server." });
+    // Real password change via Supabase Auth (authenticated session required).
+    const { supabase } = await import("../lib/store");
+    if (supabase) {
+      const { error } = await supabase.auth.updateUser({ password: newPw });
+      if (error) {
+        setMsg({ type: "err", text: "Could not update your password. Please sign in again and retry." });
+        return;
+      }
+      setMsg({ type: "ok", text: "Password updated. Use it next time you sign in." });
+    } else {
+      setMsg({ type: "ok", text: "Password change is handled by Supabase Auth on the server." });
+    }
     setOldPw(""); setNewPw(""); setConfirmPw("");
   };
 

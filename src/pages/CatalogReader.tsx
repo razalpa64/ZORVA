@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, FileWarning } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import {
   Catalog,
@@ -41,6 +41,13 @@ export default function CatalogReader() {
         setLoading(false);
         return;
       }
+      if (!issue.fileAsset?.externalFileId) {
+        setError(
+          "No file is connected to this issue yet. When an admin links a Google Drive file, it will open right here."
+        );
+        setLoading(false);
+        return;
+      }
       try {
         const blob = await fetchDriveFile(
           issue.fileAsset?.externalFileId || "",
@@ -75,15 +82,12 @@ export default function CatalogReader() {
   }, [doc, cache]);
 
   if (loading) {
-    return (
-      <div className="page-loading">
-        <p>Retrieving from Google Drive…</p>
-      </div>
-    );
+    return <div className="page-loading">Retrieving from Google Drive</div>;
   }
   if (error || !doc || !cache) {
     return (
       <div className="page-loading">
+        <FileWarning size={34} />
         <p>{error || "Could not open this issue."}</p>
         <button className="back-link" onClick={() => navigate(-1)}>
           <ArrowLeft size={15} /> Back

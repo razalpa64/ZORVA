@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Cookie } from "lucide-react";
 import { readCookie, writeCookie, eraseCookie } from "../lib/data";
 
-const CONSENT_KEY = "folio:consent";
+const CONSENT_KEY = "zorva:consent";
 
 interface Consent {
   essential: boolean;
@@ -48,7 +48,7 @@ export default function CookieConsent() {
     setConsent(c);
     setOpen(false);
     if (c.preferences && c.analytics) {
-      writeCookie("folio:prefs", readCookie("folio:prefs") || "{}", 90);
+      writeCookie("zorva:prefs", readCookie("zorva:prefs") || "{}", 90);
     }
   };
 
@@ -75,7 +75,7 @@ export default function CookieConsent() {
           <div>
             <h2 className="cookie-title">Cookie preferences</h2>
             <p className="cookie-sub">
-              Essential cookies keep Folio working. You choose the rest.
+              Essential cookies keep ZORVA working. You choose the rest.
             </p>
           </div>
         </div>
