@@ -102,11 +102,14 @@ There is **no admin button or admin signup anywhere in the public UI**.
 2. `/admin` → **Titles** → create a title (draft) → **Series** → add a run →
    **Issues** → create an issue and paste the Drive reference.
 3. Set statuses to **published**. RLS then exposes exactly those rows.
-4. Deploy a small backend proxy and set `VITE_DRIVE_PROXY` so issues can
-   stream: it must authorize server-side (service account), validate the
-   file id against `file_assets`, and stream the bytes. Until then, opened
-   issues show an honest “no file connected / streaming not configured”
-   message instead of placeholder content.
+4. Streaming needs no extra backend on Vercel: the repo ships an
+   `/api/drive` serverless function that proxies Drive downloads
+   server-side (share files as “Anyone with the link”). For large files
+   (>100MB interstitials) add a Google API key as the **server-side**
+   Vercel env `DRIVE_API_KEY`, or deploy your own proxy (service-account
+   authorized, id validated against `file_assets`) and set
+   `VITE_DRIVE_PROXY`. Failures always show an honest message — never
+   placeholder content.
 
 ## Reading your own files
 
