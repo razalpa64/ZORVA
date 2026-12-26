@@ -103,9 +103,11 @@ function createLocalStore() {
       password: string;
     }) {
       const users = (await get<LocalUser[]>("users")) || [];
-      // Generic error: no enumeration.
+      // Generic error: no enumeration. Accepts username or email.
+      const idf = username.trim().toLowerCase();
       const u = users.find(
-        (x) => x.username.toLowerCase() === username.toLowerCase()
+        (x) =>
+          x.username.toLowerCase() === idf || x.email.toLowerCase() === idf
       );
       if (!u || u.password !== hash(password)) return { ok: false };
       if (u.accountStatus !== "active") return { ok: false };

@@ -80,6 +80,9 @@ function friendlyAuthError(
   if (msg.includes("confirmation email") || msg.includes("sending confirmation") || msg.includes("error sending")) {
     return "Your account may have been created but the confirmation email failed to send. In Supabase → Authentication → Providers → Email, either configure SMTP or turn off “Confirm email” during setup, then try again.";
   }
+  if (msg.includes("not confirmed")) {
+    return "Your email isn't confirmed yet. Open the confirmation link in your inbox, then sign in.";
+  }
   if (msg.includes("password")) {
     // Password-policy rejections (length, leaked-password check, etc.)
     // are safe to echo: they describe the attempted password itself.
@@ -188,29 +191,40 @@ export async function signInWithUsername({
   username: string;
   password: string;
 }): Promise<AuthResult> {
-  if (!username || !password) {
+  // The login field accepts a username OR an email address. Typing the
+  // email into a username-only lookup never matches a username row, so
+  // users who (naturally) type their email always saw "Invalid
+  // credentials" even with the correct password.
+  const identifier = username.trim().toLowerCase();
+  if (!identifier || !password) {
     return { ok: false, genericError: true, error: "Invalid credentials" };
   }
 
   if (supabase) {
-    // Resolve username -> email via the security-definer RPC, then verify
-    // the password with Supabase Auth. The email is never exposed to the UI.
-    const { data: resolved, error } = await supabase.rpc(
-      "resolve_username_auth",
-      { p_username: username }
-    );
-    if (error) {
-      // Missing function/schema = setup problem, safe & vital to surface.
-      const em = friendlyAuthError(error, "login");
-      if (em !== "Invalid username or password.")
-        return { ok: false, genericError: true, error: em };
-      return { ok: false, genericError: true, error: "Invalid credentials" };
+    let email: string | null = null;
+    if (identifier.includes("@")) {
+      // Email pasted/typed directly — sign in with it as-is.
+      email = identifier;
+    } else {
+      // Resolve username -> email via the security-definer RPC, then verify
+      // the password with Supabase Auth. The email is never exposed to the UI.
+      const { data: resolved, error } = await supabase.rpc(
+        "resolve_username_auth",
+        { p_username: identifier }
+      );
+      if (error) {
+        // Missing function/schema = setup problem, safe & vital to surface.
+        const em = friendlyAuthError(error, "login");
+        if (em !== "Invalid username or password.")
+          return { ok: false, genericError: true, error: em };
+        return { ok: false, genericError: true, error: "Invalid credentials" };
+      }
+      if (!resolved || !resolved.length) {
+        // Generic — do not reveal whether the username exists.
+        return { ok: false, genericError: true, error: "Invalid credentials" };
+      }
+      email = resolved[0].email as string;
     }
-    if (!resolved || !resolved.length) {
-      // Generic — do not reveal whether the username exists.
-      return { ok: false, genericError: true, error: "Invalid credentials" };
-    }
-    const email = resolved[0].email as string;
     const { data: authData, error: authErr } =
       await supabase.auth.signInWithPassword({ email, password });
     if (authErr || !authData.user) {
@@ -227,7 +241,7 @@ export async function signInWithUsername({
     return { ok: true, user };
   }
 
-  const res = await local!.signInWithUsername({ username, password });
+  const res = await local!.signInWithUsername({ username: identifier, password });
   if (!res.ok) return { ok: false, genericError: true, error: "Invalid credentials" };
   const u = res.user!;
   const user: AuthUser = {
@@ -253,10 +267,15 @@ export async function requestPasswordReset(username: string): Promise<void> {
   const u = username.trim();
   if (!u || !supabase) return;
   try {
-    const { data } = await supabase.rpc("resolve_username_auth", {
-      p_username: u,
-    });
-    const email = (data?.[0]?.email as string | undefined) || null;
+    let email: string | null = null;
+    if (u.includes("@")) {
+      email = u.toLowerCase();
+    } else {
+      const { data } = await supabase.rpc("resolve_username_auth", {
+        p_username: u,
+      });
+      email = (data?.[0]?.email as string | undefined) || null;
+    }
     if (email) {
       await supabase.auth.resetPasswordForEmail(email, {
         redirectTo: `${window.location.origin}/login`,
