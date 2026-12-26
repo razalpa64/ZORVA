@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowRight, MailCheck } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
@@ -23,9 +23,22 @@ export default function Register() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(false);
+  // After a Supabase email rate-limit error, every retry sends another
+  // confirmation email and burns the project's tiny hourly quota.
+  // Cool the button down for 60s so impatient clicking can't make it worse.
+  const [cooldownUntil, setCooldownUntil] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
+  const cooling = now < cooldownUntil;
+
+  useEffect(() => {
+    if (!cooling) return;
+    const id = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [cooling]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy || Date.now() < cooldownUntil) return; // no double-sends
     setError(null);
 
     const uErr = validateUsername(username.trim());
@@ -40,7 +53,12 @@ export default function Register() {
     const res = await signUp(username.trim(), email.trim(), password);
     setBusy(false);
     if (!res.ok) {
-      setError(res.error || "Could not create the account. Try again.");
+      const msg = res.error || "Could not create the account. Try again.";
+      if (msg.includes("Too many confirmation emails")) {
+        setCooldownUntil(Date.now() + 60_000);
+        setNow(Date.now());
+      }
+      setError(msg);
       return;
     }
     if (res.pendingVerification) {
@@ -171,9 +189,17 @@ export default function Register() {
                   </div>
                 )}
 
-                <button type="submit" className="auth-submit" disabled={busy}>
-                  {busy ? "Creating account…" : "Create account"}
-                  {!busy && <ArrowRight size={17} />}
+                <button
+                  type="submit"
+                  className="auth-submit"
+                  disabled={busy || cooling}
+                >
+                  {busy
+                    ? "Creating account…"
+                    : cooling
+                      ? `Email limit — wait ${Math.max(1, Math.ceil((cooldownUntil - now) / 1000))}s`
+                      : "Create account"}
+                  {!busy && !cooling && <ArrowRight size={17} />}
                 </button>
               </form>
 

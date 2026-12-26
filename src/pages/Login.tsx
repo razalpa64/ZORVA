@@ -21,6 +21,16 @@ export default function Login() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetCooldownUntil, setResetCooldownUntil] = useState(0);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const resetCooling = nowTick < resetCooldownUntil;
+
+  useEffect(() => {
+    if (!resetCooling) return;
+    const id = window.setInterval(() => setNowTick(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [resetCooling]);
 
   useEffect(() => {
     const remembered = readCookie("zorva:remember") || readCookie("folio:remember");
@@ -124,12 +134,20 @@ export default function Login() {
                 type="button"
                 className="auth-link"
                 style={{ background: "none", border: "none", padding: 0, font: "inherit" }}
+                disabled={resetBusy || resetCooling}
                 onClick={async () => {
+                  if (resetBusy || resetCooling) return;
                   if (!username.trim()) {
                     setError("Type your username or email above first, then tap “Forgot password?”.");
                     return;
                   }
+                  setResetBusy(true);
                   await requestPasswordReset(username);
+                  setResetBusy(false);
+                  // Reset emails share the same hourly quota — don't let
+                  // repeated taps burn it.
+                  setResetCooldownUntil(Date.now() + 60_000);
+                  setNowTick(Date.now());
                   setNotice(
                     "If that account exists, a password-reset link is on its way."
                   );
