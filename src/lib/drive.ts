@@ -2,28 +2,40 @@
  * Google Drive file retrieval.
  *
  * Comic binaries stay in Google Drive — Postgres stores only the file
- * reference. Two ways for the reader to get the bytes:
+ * reference. Fetch order (first success wins):
  *
- * 1. `VITE_DRIVE_PROXY` backend (authoritative): a server you control
+ * 1. `VITE_DRIVE_PROXY` backend, if configured: a server you control
  *    authorizes with a service account and streams the file. Works for
- *    private files of any size. Metadata (`?id=…&meta=1` → JSON) also
- *    comes from here when available.
- * 2. Direct public download (fallback when no proxy is configured):
- *    `drive.usercontent.google.com/download?id=…&export=download`.
- *    Works in the browser with zero backend, but only for files shared
- *    as "Anyone with the link" and below Google's large-file
- *    confirmation interstitial (~100MB). Interstitial HTML responses
- *    are detected and reported honestly.
+ *    private files of any size.
+ * 2. Same-origin `/api/drive` Vercel function (shipped in this repo):
+ *    proxies the download server-side, avoiding browser CORS failures
+ *    against Google's download host. Present on Vercel deploys; 404s in
+ *    plain Vite dev and is then skipped.
+ * 3. Direct public download link fallback — works only for files
+ *    shared as "Anyone with the link" and below Google's large-file
+ *    confirmation interstitial; many browsers block it via CORS, which
+ *    is why (2) exists. Interstitial HTML is detected and reported.
  *
- * ZORVA never substitutes placeholder/sample files for real catalog
- * content: if a file cannot be retrieved, the reader shows why.
+ * Metadata (`fetchDriveMeta`) uses (1) or (2) when available.
+ * ZORVA never substitutes placeholder/sample files for real content:
+ * failures surface as specific, honest errors.
  */
 
 const DRIVE_PROXY = import.meta.env.VITE_DRIVE_PROXY as string | undefined;
 
-/** True when a Drive streaming/metadata proxy backend is configured. */
+/** True when an explicit Drive streaming/metadata proxy backend is configured. */
 export function isDriveProxyConfigured(): boolean {
   return Boolean(DRIVE_PROXY);
+}
+
+async function errorMessageFrom(res: Response): Promise<string | null> {
+  try {
+    const j = (await res.clone().json()) as { error?: unknown };
+    if (typeof j?.error === "string" && j.error) return j.error;
+  } catch {
+    /* not JSON — caller uses its own message */
+  }
+  return null;
 }
 
 export async function fetchDriveFile(
@@ -38,19 +50,35 @@ export async function fetchDriveFile(
   // Tolerate full share URLs in the stored reference.
   const id = normalizeDriveRef(externalFileId)?.id || externalFileId;
 
+  // 1) Explicit proxy backend.
   if (DRIVE_PROXY) {
-    const res = await fetch(
-      `${DRIVE_PROXY}?id=${encodeURIComponent(id)}`
-    );
+    const res = await fetch(`${DRIVE_PROXY}?id=${encodeURIComponent(id)}`);
     if (!res.ok) {
+      const msg = await errorMessageFrom(res);
       throw new Error(
-        `Could not retrieve "${filename}" from Google Drive (HTTP ${res.status}).`
+        msg || `Could not retrieve "${filename}" from Google Drive (HTTP ${res.status}).`
       );
     }
     return res.blob();
   }
 
-  // Direct public-download fallback (no backend configured).
+  // 2) Same-origin serverless proxy (Vercel /api/drive). On non-Vercel
+  //    hosts this 404s or returns the SPA shell — detect and fall through.
+  let apiError: string | null = null;
+  try {
+    const res = await fetch(`/api/drive?id=${encodeURIComponent(id)}`);
+    if (res.ok) {
+      const ct = res.headers.get("content-type") || "";
+      if (!ct.includes("text/html")) return res.blob();
+      apiError = null; // SPA fallback shell (local dev) — try direct next
+    } else if (res.status !== 404) {
+      apiError = await errorMessageFrom(res);
+    }
+  } catch {
+    /* no /api route here (plain Vite dev) — fall through to direct */
+  }
+
+  // 3) Direct public download link.
   const url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(
     id
   )}&export=download&confirm=t`;
@@ -59,18 +87,21 @@ export async function fetchDriveFile(
     res = await fetch(url);
   } catch {
     throw new Error(
-      `Couldn't reach Google Drive for "${filename}". Check the file is shared as “Anyone with the link”, or configure VITE_DRIVE_PROXY.`
+      apiError ||
+        `Couldn't reach Google Drive for "${filename}". Check the file is shared as “Anyone with the link”, or configure VITE_DRIVE_PROXY.`
     );
   }
   if (!res.ok) {
     throw new Error(
-      `Could not retrieve "${filename}" from Google Drive (HTTP ${res.status}). Check the file is shared as “Anyone with the link”.`
+      apiError ||
+        `Could not retrieve "${filename}" from Google Drive (HTTP ${res.status}). Check the file is shared as “Anyone with the link”.`
     );
   }
   const ct = res.headers.get("content-type") || "";
   if (ct.includes("text/html")) {
     throw new Error(
-      `Google returned a web page instead of "${filename}" — the file is probably too large for direct download (confirmation interstitial) or not shared publicly. Share it as “Anyone with the link” and keep it under ~100MB, or configure VITE_DRIVE_PROXY.`
+      apiError ||
+        `Google returned a web page instead of "${filename}" — the file is probably too large for direct download (confirmation interstitial) or not shared publicly. Share it as “Anyone with the link” and keep it under ~100MB, or configure VITE_DRIVE_PROXY.`
     );
   }
   return res.blob();
@@ -82,49 +113,59 @@ export interface DriveMeta {
   mimeType?: string;
 }
 
+function parseMetaJson(j: Record<string, unknown>): DriveMeta | null {
+  const name =
+    typeof j.name === "string"
+      ? j.name
+      : typeof j.filename === "string"
+        ? j.filename
+        : undefined;
+  const sizeRaw = j.size ?? j.sizeBytes;
+  const size =
+    typeof sizeRaw === "number"
+      ? sizeRaw
+      : typeof sizeRaw === "string"
+        ? Number(sizeRaw)
+        : undefined;
+  const mimeType =
+    typeof j.mimeType === "string"
+      ? j.mimeType
+      : typeof j.mime_type === "string"
+        ? j.mime_type
+        : undefined;
+  if (!name && !size && !mimeType) return null;
+  return {
+    name,
+    size: size !== undefined && Number.isFinite(size) ? size : undefined,
+    mimeType,
+  };
+}
+
 /**
- * Best-effort metadata via the configured proxy (`?id=…&meta=1`).
- * Returns null when no proxy is configured or it has no metadata —
+ * Best-effort metadata via the explicit proxy or the same-origin
+ * `/api/drive` function (`?id=…&meta=1`). Returns null when unavailable —
  * callers must treat that as "unknown", never fabricate values.
  */
 export async function fetchDriveMeta(
   externalFileId: string
 ): Promise<DriveMeta | null> {
-  if (!DRIVE_PROXY) return null;
-  try {
-    const res = await fetch(
-      `${DRIVE_PROXY}?id=${encodeURIComponent(externalFileId)}&meta=1`
-    );
-    if (!res.ok) return null;
-    const j = (await res.json()) as Record<string, unknown>;
-    const name =
-      typeof j.name === "string"
-        ? j.name
-        : typeof j.filename === "string"
-          ? j.filename
-          : undefined;
-    const sizeRaw = j.size ?? j.sizeBytes;
-    const size =
-      typeof sizeRaw === "number"
-        ? sizeRaw
-        : typeof sizeRaw === "string"
-          ? Number(sizeRaw)
-          : undefined;
-    const mimeType =
-      typeof j.mimeType === "string"
-        ? j.mimeType
-        : typeof j.mime_type === "string"
-          ? j.mime_type
-          : undefined;
-    if (!name && !size && !mimeType) return null;
-    return {
-      name,
-      size: size !== undefined && Number.isFinite(size) ? size : undefined,
-      mimeType,
-    };
-  } catch {
-    return null;
+  const id = normalizeDriveRef(externalFileId)?.id || externalFileId;
+  const bases = DRIVE_PROXY
+    ? [`${DRIVE_PROXY}?id=${encodeURIComponent(id)}&meta=1`]
+    : [`/api/drive?id=${encodeURIComponent(id)}&meta=1`];
+  for (const u of bases) {
+    try {
+      const res = await fetch(u);
+      if (!res.ok) continue;
+      const ct = res.headers.get("content-type") || "";
+      if (ct.includes("text/html")) continue; // SPA shell in dev — not metadata
+      const meta = parseMetaJson((await res.json()) as Record<string, unknown>);
+      if (meta) return meta;
+    } catch {
+      /* try next / give up */
+    }
   }
+  return null;
 }
 
 /**

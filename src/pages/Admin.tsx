@@ -712,27 +712,21 @@ function DriveManager() {
       return;
     }
     setValidId(r.id);
-    if (isDriveProxyConfigured()) {
-      setChecking(true);
-      setVerdict(`Valid file ID: ${r.id}. Looking up metadata…`);
-      const m = await fetchDriveMeta(r.id);
-      setChecking(false);
-      if (m) {
-        setMeta(m);
-        setVerdict(
-          `Valid file ID: ${r.id}` +
-            (m.name ? ` — “${m.name}”` : "") +
-            (m.size ? ` (${formatBytes(m.size)})` : "") +
-            ". Ready to link below."
-        );
-      } else {
-        setVerdict(
-          `Valid file ID: ${r.id}. The proxy returned no metadata, but the file can still be linked.`
-        );
-      }
+    setChecking(true);
+    setVerdict(`Valid file ID: ${r.id}. Looking up…`);
+    const m = await fetchDriveMeta(r.id);
+    setChecking(false);
+    if (m) {
+      setMeta(m);
+      setVerdict(
+        `Valid file ID: ${r.id}` +
+          (m.name ? ` — “${m.name}”` : "") +
+          (m.size ? ` (${formatBytes(m.size)})` : "") +
+          ". Ready to link below."
+      );
     } else {
       setVerdict(
-        `Valid file ID: ${r.id}. No Drive proxy is configured, so metadata lookup is skipped — you can still link it below. Readers will fetch it via Google's public download link (share the file as “Anyone with the link”).`
+        `Valid file ID: ${r.id}. Metadata isn't available here, but the file can still be linked below — readers fetch it from Drive (share the file as “Anyone with the link”).`
       );
     }
   };
