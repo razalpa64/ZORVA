@@ -1147,6 +1147,20 @@ button.hero-tile { padding: 0; font: inherit; text-align: left; }
 .admin-note { border: 2px solid var(--accent); background: rgba(255,75,0,0.12); border-radius: 16px; padding: 16px 20px; font-size: 14px; line-height: 1.6; color: #ffd9c7; }
 .drive-check { background: #1f1b14; border: 2px solid rgba(243,239,227,0.16); border-radius: 20px; padding: 24px; margin-bottom: 28px; }
 .drive-check-row { display: flex; gap: 12px; flex-wrap: wrap; }
+.drive-check-row select {
+  flex: 1; min-width: 240px;
+  background: #12100c; border: 2px solid rgba(243,239,227,0.28); border-radius: 999px;
+  color: #f3efe3; padding: 13px 20px; font-size: 14px; font-family: var(--font-ui);
+}
+.drive-link-row { margin-top: 14px; }
+.drive-unlink {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: transparent; border: 2px solid rgba(243,239,227,0.25); color: #f3efe3;
+  border-radius: 999px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+  font-family: var(--font-ui); transition: border-color 0.2s ease, color 0.2s ease;
+}
+.drive-unlink:hover { border-color: var(--accent); color: var(--accent); }
+.drive-unlink:disabled { opacity: 0.45; cursor: default; }
 .drive-check-row input {
   flex: 1; min-width: 240px;
   background: #12100c; border: 2px solid rgba(243,239,227,0.28); border-radius: 999px;
