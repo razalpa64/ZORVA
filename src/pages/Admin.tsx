@@ -674,6 +674,11 @@ function DriveManager() {
   const [checking, setChecking] = useState(false);
   const [linkIssueId, setLinkIssueId] = useState("");
   const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<"existing" | "new">("existing");
+  const [newTitle, setNewTitle] = useState("");
+  const [newSeries, setNewSeries] = useState("");
+  const [newIssueNum, setNewIssueNum] = useState("");
+  const [newIssueTitle, setNewIssueTitle] = useState("");
 
   useEffect(() => {
     getCatalog().then(setCatalog);
@@ -682,6 +687,10 @@ function DriveManager() {
   const issues = catalog?.issues || [];
   const seriesName = (id: string) =>
     catalog?.series.find((x) => x.id === id)?.name || "Series";
+
+  // No issues in the catalog? Skip the picker entirely and create inline —
+  // the old flow dead-ended here ("create one on the Issues tab first").
+  const effectiveMode = issues.length === 0 ? "new" : mode;
 
   // Default the picker to the first issue that has no file yet.
   useEffect(() => {
@@ -775,6 +784,114 @@ function DriveManager() {
     }
   };
 
+  const slugify = (v: string) =>
+    v.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+  /** Create title/series (reusing matches) + a published issue, with the file linked. */
+  const createAndLink = async () => {
+    if (!catalog || !validId || busy) return;
+    const titleName = newTitle.trim();
+    const seriesVal = newSeries.trim();
+    const num = newIssueNum.trim();
+    if (!titleName || !seriesVal || !num) {
+      setVerdict("Add a title, a series and an issue number to create the issue.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const now = Date.now();
+      const titles = [...catalog.titles];
+      let title = titles.find(
+        (t) => t.name.toLowerCase() === titleName.toLowerCase()
+      );
+      if (!title) {
+        let slug = slugify(titleName) || `title-${now}`;
+        let n = 2;
+        while (titles.some((t) => t.slug === slug)) slug = `${slugify(titleName)}-${n++}`;
+        title = {
+          id: "tmp-title-" + now,
+          slug,
+          name: titleName,
+          description: "",
+          synopsis: "",
+          franchiseId: catalog.franchises[0]?.id || null,
+          primaryPublisherId: catalog.publishers[0]?.id || null,
+          coverAssetId: null,
+          status: "published",
+          featured: false,
+          genreIds: [],
+        };
+        titles.push(title);
+      }
+      const seriesArr = [...catalog.series];
+      let series = seriesArr.find(
+        (x) =>
+          x.titleId === title!.id &&
+          x.name.toLowerCase() === seriesVal.toLowerCase()
+      );
+      if (!series) {
+        series = {
+          id: "tmp-series-" + now,
+          titleId: title.id,
+          name: seriesVal,
+          volumeNumber: null,
+          startYear: null,
+          endYear: null,
+          publisherId: null,
+          format: "",
+          description: "",
+          coverAssetId: null,
+          status: "published",
+          sortOrder: seriesArr.filter((x) => x.titleId === title!.id).length + 1,
+        };
+        seriesArr.push(series);
+      }
+      const issue = {
+        id: "tmp-issue-" + now,
+        seriesId: series.id,
+        issueNumber: num,
+        issueTitle: newIssueTitle.trim(),
+        publicationDate: null,
+        displayOrder:
+          catalog.issues.filter((x) => x.seriesId === series!.id).length + 1,
+        description: "",
+        pageCount: null,
+        coverAssetId: null,
+        status: "published",
+        genreIds: [] as string[],
+        creatorNames: [] as string[],
+        fileAsset: {
+          id: "file-" + now,
+          externalFileId: validId,
+          originalFilename:
+            meta?.name || newIssueTitle.trim() || titleName,
+          mimeType: meta?.mimeType || "application/pdf",
+        },
+      };
+      await persist({
+        ...catalog,
+        titles,
+        series: seriesArr,
+        issues: [...catalog.issues, issue],
+      });
+      setVerdict(
+        `Created “${titleName}” → “${seriesVal}” #${num} (Published) with the file linked. Find it in the Library — tweak cover/status anytime on the Issues tab. Paste the next file link to add another issue.`
+      );
+      setRef("");
+      setValidId(null);
+      setMeta(null);
+      setNewIssueTitle("");
+      const nextNum = Number(num);
+      if (Number.isFinite(nextNum)) setNewIssueNum(String(nextNum + 1));
+    } catch {
+      setVerdict(
+        "Creating the issue failed — check your connection and Supabase setup, then try again."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const unlink = async (issueId: string) => {
     if (!catalog || busy) return;
     setBusy(true);
@@ -829,37 +946,114 @@ function DriveManager() {
           </button>
         </div>
         {verdict && <p className="field-hint">{verdict}</p>}
-        {validId && (
-          <>
+
+        {validId && issues.length > 0 && (
+          <div className="drive-mode-row">
+            <button
+              className={`drive-mode ${effectiveMode === "existing" ? "is-on" : ""}`}
+              onClick={() => setMode("existing")}
+            >
+              Link to existing issue
+            </button>
+            <button
+              className={`drive-mode ${effectiveMode === "new" ? "is-on" : ""}`}
+              onClick={() => setMode("new")}
+            >
+              Create new issue & link
+            </button>
+          </div>
+        )}
+
+        {validId && effectiveMode === "existing" && (
+          <div className="drive-check-row drive-link-row">
+            <select
+              value={linkIssueId}
+              onChange={(e) => setLinkIssueId(e.target.value)}
+              aria-label="Issue to link this file to"
+            >
+              {issues.map((i) => (
+                <option key={i.id} value={i.id}>
+                  {seriesName(i.seriesId)} #{i.issueNumber} —{" "}
+                  {i.issueTitle || "(untitled)"}
+                  {i.fileAsset?.externalFileId ? " (has a file)" : " (no file)"}
+                </option>
+              ))}
+            </select>
+            <button
+              className="dash-save"
+              onClick={() => void linkFile()}
+              disabled={busy || !linkIssueId}
+            >
+              <Link2 size={15} /> {busy ? "Linking…" : "Link file"}
+            </button>
+          </div>
+        )}
+
+        {validId && effectiveMode === "new" && (
+          <div className="drive-create">
+            <div className="pref-grid">
+              <label className="field">
+                <span className="field-label">Title</span>
+                <input
+                  list="drive-title-options"
+                  value={newTitle}
+                  onChange={(e) => setNewTitle(e.target.value)}
+                  placeholder="e.g. Captain America"
+                />
+                <datalist id="drive-title-options">
+                  {(catalog?.titles || []).map((t) => (
+                    <option key={t.id} value={t.name} />
+                  ))}
+                </datalist>
+              </label>
+              <label className="field">
+                <span className="field-label">Series</span>
+                <input
+                  list="drive-series-options"
+                  value={newSeries}
+                  onChange={(e) => setNewSeries(e.target.value)}
+                  placeholder="e.g. Captain America (2015)"
+                />
+                <datalist id="drive-series-options">
+                  {(catalog?.series || []).map((x) => (
+                    <option key={x.id} value={x.name} />
+                  ))}
+                </datalist>
+              </label>
+              <label className="field">
+                <span className="field-label">Issue #</span>
+                <input
+                  value={newIssueNum}
+                  onChange={(e) => setNewIssueNum(e.target.value)}
+                  placeholder="1"
+                  inputMode="numeric"
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Issue title (optional)</span>
+                <input
+                  value={newIssueTitle}
+                  onChange={(e) => setNewIssueTitle(e.target.value)}
+                  placeholder="e.g. The Tomorrow Soldier"
+                />
+              </label>
+            </div>
             <div className="drive-check-row drive-link-row">
-              <select
-                value={linkIssueId}
-                onChange={(e) => setLinkIssueId(e.target.value)}
-                aria-label="Issue to link this file to"
-              >
-                {issues.map((i) => (
-                  <option key={i.id} value={i.id}>
-                    {seriesName(i.seriesId)} #{i.issueNumber} —{" "}
-                    {i.issueTitle || "(untitled)"}
-                    {i.fileAsset?.externalFileId ? " (has a file)" : " (no file)"}
-                  </option>
-                ))}
-              </select>
+              <span className="field-hint drive-create-hint">
+                Creates the title/series if new, publishes the issue, and
+                links this file — one step.
+              </span>
               <button
                 className="dash-save"
-                onClick={() => void linkFile()}
-                disabled={busy || !linkIssueId || issues.length === 0}
+                onClick={() => void createAndLink()}
+                disabled={
+                  busy || !newTitle.trim() || !newSeries.trim() || !newIssueNum.trim()
+                }
               >
-                <Link2 size={15} /> {busy ? "Linking…" : "Link file"}
+                <Plus size={15} /> {busy ? "Creating…" : "Create & link"}
               </button>
             </div>
-            {issues.length === 0 && (
-              <p className="field-hint">
-                No issues exist yet — create one on the Issues tab first, then
-                come back and link its file here.
-              </p>
-            )}
-          </>
+          </div>
         )}
       </div>
 
@@ -891,8 +1085,8 @@ function DriveManager() {
             {files.length === 0 && (
               <tr>
                 <td colSpan={4} className="cell-mono">
-                  No files linked yet. Validate a Drive link above and link it
-                  to an issue — it will appear here.
+                  No files linked yet. Validate a Drive link above — you can
+                  link it to an existing issue or create a new one right here.
                 </td>
               </tr>
             )}
