@@ -694,38 +694,57 @@ export interface DriveFolderFile {
 
 /**
  * Validate a Drive folder reference. Accepts `/drive/folders/<id>`
- * URLs (incl. `/drive/u/0/folders/<id>`) and bare 25–40 char ids.
- * Listing itself happens server-side (`?folder=` on /api/drive with
- * the server API key) — the browser never sees credentials.
+ * URLs (incl. `/drive/u/0/folders/<id>`), embedded-folder-view URLs,
+ * and bare 25–40 char ids. Listing itself happens server-side
+ * (`?folder=` on /api/drive): the official Drive API when a server
+ * key is configured, otherwise Google's public embedded folder view
+ * for link-shared folders. The browser never sees credentials.
  */
-export function normalizeDriveFolderRef(input: string): { id: string } | null {
+export function normalizeDriveFolderRef(
+  input: string
+): { id: string; resourceKey?: string } | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
-  if (/^[0-9A-Za-z_-]{25,40}$/.test(trimmed)) return { id: trimmed };
-  const m = trimmed.match(/\/folders\/([0-9A-Za-z_-]{25,40})/);
-  if (m) return { id: m[1] };
+  const rkRaw = trimmed.match(/[?&]resourcekey=([^&#]+)/i)?.[1];
+  let resourceKey: string | undefined;
+  if (rkRaw) {
+    try {
+      resourceKey = decodeURIComponent(rkRaw);
+    } catch {
+      resourceKey = rkRaw;
+    }
+  }
+  if (/^[0-9A-Za-z_-]{25,40}$/.test(trimmed)) {
+    return resourceKey ? { id: trimmed, resourceKey } : { id: trimmed };
+  }
+  const m =
+    trimmed.match(/\/folders\/([0-9A-Za-z_-]{25,40})/) ||
+    trimmed.match(/[?&]id=([0-9A-Za-z_-]{25,40})/);
+  if (m) return resourceKey ? { id: m[1], resourceKey } : { id: m[1] };
   return null;
 }
 
 /**
  * List a Drive folder's files (metadata only) via the same-origin
- * function. Throws a specific error when the server has no API key
- * configured, the folder is inaccessible, or Drive rate-limits.
+ * function. Link-shared folders work without a server API key; throws
+ * a specific error when the folder is inaccessible or Drive limits.
  */
 export async function fetchDriveFolder(
   ref: string,
   opts: { recursive?: boolean } = {}
 ): Promise<DriveFolderFile[]> {
-  const folderId = normalizeDriveFolderRef(ref)?.id;
-  if (!folderId) {
+  const folderRef = normalizeDriveFolderRef(ref);
+  if (!folderRef) {
     throw new Error(
       "That doesn't look like a Google Drive folder link. Paste a link like https://drive.google.com/drive/folders/…"
     );
   }
   const base = DRIVE_PROXY || "/api/drive";
-  const url = `${base}?folder=${encodeURIComponent(folderId)}${
-    opts.recursive ? "&recursive=1" : ""
-  }`;
+  const url = `${base}?folder=${encodeURIComponent(folderRef.id)}${
+    folderRef.resourceKey
+      ? `&resourcekey=${encodeURIComponent(folderRef.resourceKey)}`
+      : ""
+  }${opts.recursive ? "&recursive=1" : ""}`;
   const res = await fetchWithHeaderTimeout(url, {}, 60_000);
   if (!res.ok) {
     const msg = await errorMessageFrom(res);

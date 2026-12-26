@@ -7,18 +7,23 @@ the existing Publisher → Title → Run → Volume → Issue hierarchy.
 
 ## Requirements — read this first
 
-**Folder scanning needs a server-side Google Drive API key.**
-Listing a folder's contents is an authorized Drive API operation; it
-cannot be done from the browser without exposing credentials
-(and a public share link alone does not grant API listing access).
-Set `DRIVE_API_KEY` (a Google API key with the Drive API enabled) in
-the Vercel environment and redeploy. Without it, Scan Folder returns
-a clear 501 explaining exactly that — single-file linking/reading
-keep working without a key, as before.
+**No Drive API key is required for link-shared folders.** When
+`DRIVE_API_KEY` is not set, the server lists the folder through
+Google's public `embeddedfolderview` page — the same keyless listing
+used by other Drive folder tools — which works for folders shared as
+“Anyone with the link”. The folder must have that sharing level; a
+private folder still cannot be scanned this way.
 
-The folder must be readable by that key (shared publicly, or owned by
-the key's project account). Files imported this way keep their Drive
-ids; reading still goes through the normal streaming pipeline.
+Setting the optional server-side `DRIVE_API_KEY` (Google API key with
+the Drive API enabled, in the Vercel environment) upgrades listing to
+the official Drive API: full pagination and complete metadata
+(size, modified time, md5 checksum). Without a key the public listing
+is best-effort: Google's embedded page is undocumented, returns
+name/id/MIME (and sometimes a human-readable size) but no checksum or
+precise modified time, so md5-based duplicate detection is simply
+unavailable for that scan. Either way the browser never sees
+credentials, and files keep their Drive ids for the normal streaming
+reader pipeline.
 
 ## Workflow
 
@@ -28,7 +33,9 @@ ids; reading still goes through the normal streaming pipeline.
    (1984)* and *(2015)* are different runs of one title.
 2. **Scan** — paste a folder URL (`/drive/folders/…`), optional
    recursive descent into subfolders. Metadata only; nothing is
-   downloaded. Pagination is handled server-side.
+   downloaded. With a server API key, Drive API pagination is handled
+   server-side; without one, each folder is read from its public
+   embedded view.
 3. **Generate Metadata** — sequential, cancellable analysis of the
    selected files (progress bar + per-file status; **Retry failed**
    re-queues failures; re-running never duplicates).
@@ -81,6 +88,8 @@ from ComicInfo.xml, not from recognizing faces on the page.
   and you can import finished files while… simply press Cancel, then
   use the rows already marked Ready.
 - Folder listing is capped server-side (10,000 files / 200 folders).
+  The keyless public view may itself cap how many entries Google
+  renders per folder; the API-key path has no such practical limit.
 - Drive API rate limits surface as a clear “wait and scan again”.
 - Genres from ComicInfo are matched to existing catalog genres by
   name; unmatched genre names still land in keywords (nothing lost).

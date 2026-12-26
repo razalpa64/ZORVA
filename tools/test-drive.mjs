@@ -206,7 +206,7 @@ globalThis.fetch = upstream("honor");
   const file = (id, name, mimeType, extra = {}) => ({
     id, name, mimeType, size: "12345", modifiedTime: "2026-01-01T00:00:00.000Z", md5Checksum: "abc123", ...extra,
   });
-  globalThis.fetch = async (url) => {
+  const apiFetch = async (url) => {
     const u = new URL(String(url));
     const q = u.searchParams.get("q") || "";
     const token = u.searchParams.get("pageToken");
@@ -228,15 +228,45 @@ globalThis.fetch = upstream("honor");
     return Response.json({ files: [] });
   };
 
-  // Without a server key: honest 501, no upstream call.
+  // Without a server key: public embedded-folder-view fallback.
   delete process.env.DRIVE_API_KEY;
   {
+    const PUB_A = "fileA000000000000000000001";
+    const PUB_C = "fileC000000000000000000001";
+    const entryFile = (id, title, mime, subtitle) => `<div class="flip-entry" id="entry-${id}"><a href="https://drive.google.com/file/d/${id}/view?usp=sharing"><img src="https://drive-thirdparty.googleusercontent.com/16/type/${mime}"><div class="flip-entry-title">${title}</div><div class="flip-entry-subtitle">${subtitle}</div></a></div>`;
+    const entryFolder = (id, title) => `<div class="flip-entry" id="entry-${id}"><a href="https://drive.google.com/drive/folders/${id}"><img src="https://drive-thirdparty.googleusercontent.com/16/type/application%2Fvnd.google-apps.folder"><div class="flip-entry-title">${title}</div></a></div>`;
+    globalThis.fetch = async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname === "drive.google.com" && u.pathname === "/embeddedfolderview") {
+        const id = u.searchParams.get("id");
+        if (id === FOLDER1) {
+          return new Response(entryFile(PUB_A, "Secret Wars &amp; Beyond 002.pdf", "application%2Fpdf", "1.5 MB") + entryFolder(FOLDER2, "Subfolder"), { status: 200, headers: { "content-type": "text/html" } });
+        }
+        if (id === FOLDER2) {
+          return new Response(entryFile(PUB_C, "Secret Wars 003.cbz", "application%2Fx-cbz", "12 KB"), { status: 200, headers: { "content-type": "text/html" } });
+        }
+      }
+      return new Response("nope", { status: 404 });
+    };
     const res = await callHandler(`/api/drive?folder=${FOLDER1}`);
     let j = null;
     try { j = JSON.parse(res.bodyText()); } catch {}
-    ok("folder no-key 501", res.statusCode === 501 && String(j?.error || "").includes("DRIVE_API_KEY"), `${res.statusCode} ${JSON.stringify(j)}`);
+    ok(
+      "folder no-key public view parses",
+      res.statusCode === 200 && j?.source === "public-folder-view" && j?.files?.length === 1 && j.files[0].name === "Secret Wars & Beyond 002.pdf" && j.files[0].mimeType === "application/pdf" && j.files[0].size === 1572864,
+      `${res.statusCode} ${JSON.stringify(j)}`
+    );
+    const resR = await callHandler(`/api/drive?folder=${FOLDER1}&recursive=1`);
+    let jr = null;
+    try { jr = JSON.parse(resR.bodyText()); } catch {}
+    ok(
+      "folder no-key recursive public view",
+      resR.statusCode === 200 && jr?.files?.length === 2 && jr.files.some((f) => f.name === "Secret Wars 003.cbz" && f.mimeType === "application/x-cbz" && f.size === 12288),
+      `${resR.statusCode} ${JSON.stringify(jr)}`
+    );
   }
 
+  globalThis.fetch = apiFetch;
   process.env.DRIVE_API_KEY = "test-key";
   {
     const res = await callHandler(`/api/drive?folder=${FOLDER1}`);
@@ -410,6 +440,7 @@ ok("folder ref: folders url", normalizeDriveFolderRef(`https://drive.google.com/
 ok("folder ref: u/0 url", normalizeDriveFolderRef(`https://drive.google.com/drive/u/0/folders/${ID28}`)?.id === ID28);
 ok("folder ref: bare id", normalizeDriveFolderRef(ID28)?.id === ID28);
 ok("folder ref: file url rejected", normalizeDriveFolderRef(`https://drive.google.com/file/d/${ID28}/view`) === null);
+ok("folder ref: embedded view + resourcekey", normalizeDriveFolderRef(`https://drive.google.com/embeddedfolderview?id=${ID28}&resourcekey=RK12345678`)?.resourceKey === "RK12345678");
 {
   clearDriveMetaCache();
   globalThis.fetch = async (url) => {

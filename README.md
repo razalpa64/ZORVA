@@ -148,10 +148,10 @@ There is **no admin button or admin signup anywhere in the public UI**.
 Drive *folder* link to scan it, auto-generate covers/metadata from the
 files (ComicInfo.xml, PDF metadata, filename patterns, cover scoring —
 no OCR, no invented data), review, and import the whole run in one
-click (Draft by default). Folder *listing* is an authorized Drive API
-call, so it needs the server-side `DRIVE_API_KEY` set in Vercel (the
-scan tells you clearly when it's missing); single-file linking and
-reading work without a key, as before. Details and limits:
+click (Draft by default). Link-shared folders scan without any API
+key (keyless public folder view); optionally set the server-side
+`DRIVE_API_KEY` in Vercel to upgrade listing to the official Drive
+API with full pagination and checksums. Details and limits:
 `docs/bulk-import.md`.
 
 ## Reading your own files
