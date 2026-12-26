@@ -13,6 +13,7 @@ import {
   Check,
   X,
   ArrowLeft,
+  Link2,
 } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import {
@@ -20,7 +21,12 @@ import {
   getCatalog,
   saveCatalog,
 } from "../lib/data";
-import { normalizeDriveRef } from "../lib/drive";
+import {
+  normalizeDriveRef,
+  fetchDriveMeta,
+  isDriveProxyConfigured,
+  type DriveMeta,
+} from "../lib/drive";
 import { local, isSupabaseConfigured } from "../lib/store";
 
 type Tab =
@@ -123,7 +129,10 @@ function Overview() {
         <Stat label="Registered users" value={users.length} />
       </div>
       <div className="admin-note">
-        <strong>Google Drive:</strong> {isSupabaseConfigured ? "Supabase configured — files stream via backend proxy." : "Local mode — Drive proxy pending backend deployment."}
+        <strong>Google Drive:</strong> Comic files stream from Google Drive
+        — via the configured backend proxy when one is set, otherwise via
+        Google's public download link (share files as “Anyone with the
+        link”). {isSupabaseConfigured ? "" : "Local demo mode: Drive links still work the same way."}
       </div>
     </div>
   );
@@ -542,20 +551,28 @@ function IssuesEditor() {
               id="drive-ref"
               value={draft.fileAsset?.externalFileId || ""}
               onChange={(e) => {
-                const ref = normalizeDriveRef(e.target.value);
+                const raw = e.target.value;
+                const ref = normalizeDriveRef(raw);
+                const prevName = draft.fileAsset?.originalFilename || "";
                 setDraft({
                   ...draft,
-                  fileAsset: ref
-                    ? { id: "file-" + Date.now(), externalFileId: ref.id, originalFilename: e.target.value, mimeType: "application/pdf" }
-                    : { id: draft.fileAsset?.id || "file-" + Date.now(), externalFileId: draft.fileAsset?.externalFileId || "", originalFilename: e.target.value, mimeType: draft.fileAsset?.mimeType || "application/pdf" },
+                  fileAsset: {
+                    id: draft.fileAsset?.id || "file-" + Date.now(),
+                    externalFileId: ref ? ref.id : raw,
+                    // Never store a URL as the filename; keep a real name if one was set.
+                    originalFilename: /^https?:\/\//i.test(prevName) ? "" : prevName,
+                    mimeType: draft.fileAsset?.mimeType || "application/pdf",
+                  },
                 });
               }}
               placeholder="Paste Drive URL or file ID"
             />
             <span className="field-hint">
               {normalizeDriveRef(draft.fileAsset?.externalFileId || "")
-                ? "Valid Drive reference — file will stream via the backend proxy."
-                : "Enter a valid Drive file URL or ID."}
+                ? "Valid Drive reference — readers fetch it from Drive (configured proxy if set, otherwise the public download link; share as “Anyone with the link”)."
+                : draft.fileAsset?.externalFileId
+                  ? "That doesn't look like a Drive URL or ID yet — paste the full share link."
+                  : "Enter a valid Drive file URL or ID."}
             </span>
           </label>
           <label className="field">
@@ -641,24 +658,147 @@ function UsersManager() {
 
 /* ---------------- Drive manager ---------------- */
 
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function DriveManager() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [ref, setRef] = useState("");
-  const [verdict, setVerdict] = useState<string>("");
+  const [validId, setValidId] = useState<string | null>(null);
+  const [meta, setMeta] = useState<DriveMeta | null>(null);
+  const [verdict, setVerdict] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [linkIssueId, setLinkIssueId] = useState("");
+  const [busy, setBusy] = useState(false);
 
-  useEffect(() => { getCatalog().then(setCatalog); }, []);
+  useEffect(() => {
+    getCatalog().then(setCatalog);
+  }, []);
 
-  const check = () => {
+  const issues = catalog?.issues || [];
+  const seriesName = (id: string) =>
+    catalog?.series.find((x) => x.id === id)?.name || "Series";
+
+  // Default the picker to the first issue that has no file yet.
+  useEffect(() => {
+    if (!catalog || linkIssueId) return;
+    const first =
+      catalog.issues.find((i) => !i.fileAsset?.externalFileId) ||
+      catalog.issues[0];
+    if (first) setLinkIssueId(first.id);
+  }, [catalog, linkIssueId]);
+
+  const check = async () => {
     const r = normalizeDriveRef(ref);
-    setVerdict(
-      r
-        ? `Valid file ID: ${r.id}. The backend will resolve metadata, size, and availability via the Drive API.`
-        : "Invalid — enter a Drive file URL or a 25–40 character file ID."
-    );
+    setMeta(null);
+    if (!r) {
+      setValidId(null);
+      setVerdict(
+        "Invalid — paste a Drive file URL (drive.google.com/file/d/…) or a 25–40 character file ID."
+      );
+      return;
+    }
+    setValidId(r.id);
+    if (isDriveProxyConfigured()) {
+      setChecking(true);
+      setVerdict(`Valid file ID: ${r.id}. Looking up metadata…`);
+      const m = await fetchDriveMeta(r.id);
+      setChecking(false);
+      if (m) {
+        setMeta(m);
+        setVerdict(
+          `Valid file ID: ${r.id}` +
+            (m.name ? ` — “${m.name}”` : "") +
+            (m.size ? ` (${formatBytes(m.size)})` : "") +
+            ". Ready to link below."
+        );
+      } else {
+        setVerdict(
+          `Valid file ID: ${r.id}. The proxy returned no metadata, but the file can still be linked.`
+        );
+      }
+    } else {
+      setVerdict(
+        `Valid file ID: ${r.id}. No Drive proxy is configured, so metadata lookup is skipped — you can still link it below. Readers will fetch it via Google's public download link (share the file as “Anyone with the link”).`
+      );
+    }
   };
 
-  const files = (catalog?.issues || [])
-    .map((i) => ({ id: i.id, file: i.fileAsset?.externalFileId, name: i.issueTitle, filename: i.fileAsset?.originalFilename }))
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & {
+        coverAssets: [];
+      }
+    );
+    setCatalog(await getCatalog());
+  };
+
+  const linkFile = async () => {
+    if (!catalog || !validId || !linkIssueId || busy) return;
+    setBusy(true);
+    try {
+      const target = catalog.issues.find((i) => i.id === linkIssueId);
+      const nextIssues = catalog.issues.map((i) =>
+        i.id !== linkIssueId
+          ? i
+          : {
+              ...i,
+              fileAsset: {
+                id: i.fileAsset?.id || "file-" + Date.now(),
+                externalFileId: validId,
+                originalFilename: meta?.name || i.issueTitle || "",
+                mimeType: meta?.mimeType || "application/pdf",
+              },
+            }
+      );
+      await persist({ ...catalog, issues: nextIssues });
+      setVerdict(
+        `Linked to “${target?.issueTitle || "issue"}”. It now appears under Linked files and opens in the reader${
+          isDriveProxyConfigured()
+            ? " via the backend proxy"
+            : " via the public Drive download link"
+        }.`
+      );
+      setRef("");
+      setValidId(null);
+      setMeta(null);
+    } catch {
+      setVerdict(
+        "Linking failed — check your connection and Supabase setup, then try again."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unlink = async (issueId: string) => {
+    if (!catalog || busy) return;
+    setBusy(true);
+    try {
+      const nextIssues = catalog.issues.map((i) =>
+        i.id !== issueId ? i : { ...i, fileAsset: null }
+      );
+      await persist({ ...catalog, issues: nextIssues });
+    } catch {
+      // Reload in persist() already failed; the list below shows the truth.
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const files = issues
+    .map((i) => ({
+      id: i.id,
+      file:
+        normalizeDriveRef(i.fileAsset?.externalFileId || "")?.id ||
+        i.fileAsset?.externalFileId,
+      name: i.issueTitle,
+      filename: i.fileAsset?.originalFilename,
+    }))
     .filter((f) => f.file);
 
   return (
@@ -670,26 +810,92 @@ function DriveManager() {
       </p>
 
       <div className="drive-check">
-        <h3 className="dash-sub">Validate a Drive reference</h3>
+        <h3 className="dash-sub">Validate & link a Drive file</h3>
         <div className="drive-check-row">
-          <input value={ref} onChange={(e) => setRef(e.target.value)} placeholder="Paste Drive URL or file ID" />
-          <button className="dash-save" onClick={check}>Check</button>
+          <input
+            value={ref}
+            onChange={(e) => {
+              setRef(e.target.value);
+              setValidId(null);
+              setMeta(null);
+            }}
+            placeholder="Paste Drive URL or file ID"
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void check();
+            }}
+          />
+          <button className="dash-save" onClick={() => void check()} disabled={checking}>
+            {checking ? "Checking…" : "Check"}
+          </button>
         </div>
         {verdict && <p className="field-hint">{verdict}</p>}
+        {validId && (
+          <>
+            <div className="drive-check-row drive-link-row">
+              <select
+                value={linkIssueId}
+                onChange={(e) => setLinkIssueId(e.target.value)}
+                aria-label="Issue to link this file to"
+              >
+                {issues.map((i) => (
+                  <option key={i.id} value={i.id}>
+                    {seriesName(i.seriesId)} #{i.issueNumber} —{" "}
+                    {i.issueTitle || "(untitled)"}
+                    {i.fileAsset?.externalFileId ? " (has a file)" : " (no file)"}
+                  </option>
+                ))}
+              </select>
+              <button
+                className="dash-save"
+                onClick={() => void linkFile()}
+                disabled={busy || !linkIssueId || issues.length === 0}
+              >
+                <Link2 size={15} /> {busy ? "Linking…" : "Link file"}
+              </button>
+            </div>
+            {issues.length === 0 && (
+              <p className="field-hint">
+                No issues exist yet — create one on the Issues tab first, then
+                come back and link its file here.
+              </p>
+            )}
+          </>
+        )}
       </div>
 
       <div className="dash-section">
         <h3 className="dash-sub">Linked files ({files.length})</h3>
         <table className="admin-table">
-          <thead><tr><th>Issue</th><th>Filename</th><th>Drive ID</th></tr></thead>
+          <thead>
+            <tr><th>Issue</th><th>Filename</th><th>Drive ID</th><th>Actions</th></tr>
+          </thead>
           <tbody>
             {files.map((f) => (
               <tr key={f.id}>
                 <td className="cell-strong">{f.name}</td>
-                <td>{f.filename}</td>
+                <td>{f.filename || "—"}</td>
                 <td className="cell-mono">{f.file}</td>
+                <td>
+                  <button
+                    className="drive-unlink"
+                    onClick={() => void unlink(f.id)}
+                    disabled={busy}
+                    aria-label={`Unlink file from ${f.name}`}
+                    title="Remove this Drive file from the issue"
+                  >
+                    <Trash2 size={14} /> Unlink
+                  </button>
+                </td>
               </tr>
             ))}
+            {files.length === 0 && (
+              <tr>
+                <td colSpan={4} className="cell-mono">
+                  No files linked yet. Validate a Drive link above and link it
+                  to an issue — it will appear here.
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
