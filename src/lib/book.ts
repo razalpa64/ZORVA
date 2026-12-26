@@ -39,9 +39,9 @@ export interface FrameState {
   quality?: Quality;
 }
 
-function easeInOutCubic(t: number): number {
-  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-}
+// NOTE: turn progress `p` arriving here is already eased by the caller
+// (BookCanvas). The renderer maps it straight to an angle — easing twice
+// made the sheet whip through the middle of the turn.
 
 /* ----------------------------------------------------------------------- */
 /* Static page + book body                                                 */
@@ -261,96 +261,99 @@ function drawTurn(
   const { layout, paper } = s;
   const { bookX, bookY, pageW, pageH } = layout;
   const spineX = bookX + pageW;
-  const p = easeInOutCubic(Math.max(0, Math.min(1, turn.p)));
-  const theta = p * Math.PI;
-  const cos = Math.cos(theta);
-  const sin = Math.sin(theta);
-  const isRight = turn.side === "right";
+  const p = Math.max(0, Math.min(1, turn.p)); // already eased by caller
   const quality = s.quality ?? "realistic";
 
-  const N = quality === "realistic" ? 90 : 54;
+  const N = quality === "realistic" ? 120 : 72;
+  const curl = quality === "realistic" ? 0.16 : 0.1;
 
+  const frontPage = provider(turn.front);
+  const backPage = provider(turn.back);
+
+  // Per-column angle. The bend is anchored at both ends (spine hinge and
+  // outer edge follow the rigid angle exactly — a grabbed corner still
+  // tracks the cursor), while the middle of the sheet trails behind,
+  // which is what makes it read as flexing paper instead of cardboard.
+  const bend = curl * Math.sin(p * Math.PI);
+  const xs = new Array<number>(N);
+  const pus = new Array<number>(N);
   for (let i = 0; i < N; i++) {
     const u = i / (N - 1); // 0 at spine .. 1 at outer edge
-    const d = u * pageW;
-    const worldX = spineX - d * cos; // universal hinge formula
-    const depth = d * sin; // toward viewer
-
-    // which face are we showing?
-    const showBack = theta > Math.PI / 2;
-    const srcIndex = showBack ? turn.back : turn.front;
-    const page = provider(srcIndex);
-    const srcW = page ? page.width : 1400;
-    // each column covers 1/N of the source width so the whole page is sampled
-    const slice = Math.max(1, Math.round(srcW / N));
-    // sample mapping (see engine notes): front/back mirrored per side
-    let sx: number;
-    if (isRight) sx = showBack ? (1 - u) * srcW : u * srcW;
-    else sx = showBack ? u * srcW : (1 - u) * srcW;
-    sx = Math.max(0, Math.min(srcW - 1, sx));
-
-    // foreshortened on-screen width of this column
-    const dw = Math.max(0.6, (pageW / (N - 1)) * Math.abs(cos));
-    // subtle paper bow: center columns lift a touch, scaled by lift
-    const bowAmt = quality === "realistic" ? 0.05 : 0.025;
-    const bow = Math.sin(Math.PI * u) * sin * pageH * bowAmt;
-    const dh = pageH * (1 - Math.sin(Math.PI * u) * sin * (quality === "realistic" ? 0.03 : 0.015));
-    const dy = bookY + (pageH - dh) / 2 + bow;
-
-    ctx.save();
-    if (page) {
-      ctx.drawImage(page.canvas, sx, 0, slice, page.height, worldX - dw / 2, dy, dw, dh);
-    } else {
-      drawPaper(ctx, worldX - dw / 2, dy, dw, dh, paper, shadeTone(paper));
-    }
-    ctx.restore();
+    const pu = Math.max(0, Math.min(1, p - Math.sin(Math.PI * u) * bend));
+    pus[i] = pu;
+    xs[i] = spineX - u * pageW * Math.cos(pu * Math.PI);
   }
+  let flapMin = spineX;
+  let flapMax = spineX;
+  for (const x of xs) {
+    if (x < flapMin) flapMin = x;
+    if (x > flapMax) flapMax = x;
+  }
+  const lift = Math.sin(p * Math.PI); // 0 flat .. 1 mid-turn
+  const farX =
+    Math.abs(flapMin - spineX) > Math.abs(flapMax - spineX) ? flapMin : flapMax;
 
-  // ---- Shadows that move with the paper ----
-  // Horizontal position of the flap's outer edge right now.
-  const outerU = 1;
-  const outerX = spineX - outerU * pageW * cos;
-  const lift = sin; // 0..1 how far the page has lifted
-
+  // ---- Cast shadow on the under-page (drawn beneath the flap) ----
   ctx.save();
-  // Cast shadow of the lifted page onto the underlying book surface.
-  const shadowAlpha = 0.32 * lift;
-  const cg = ctx.createLinearGradient(
-    Math.min(outerX, spineX),
-    0,
-    Math.max(outerX, spineX),
-    0
-  );
-  if (isRight) {
-    cg.addColorStop(0, `rgba(0,0,0,${shadowAlpha})`);
+  if (Math.abs(farX - spineX) > 2) {
+    const cg = ctx.createLinearGradient(spineX, 0, farX, 0);
+    cg.addColorStop(0, `rgba(0,0,0,${0.26 * lift})`);
     cg.addColorStop(1, "rgba(0,0,0,0)");
-  } else {
-    cg.addColorStop(0, "rgba(0,0,0,0)");
-    cg.addColorStop(1, `rgba(0,0,0,${shadowAlpha})`);
+    ctx.fillStyle = cg;
+    ctx.fillRect(flapMin, bookY + pageH * 0.03, flapMax - flapMin, pageH * 0.94);
   }
-  ctx.fillStyle = cg;
-  const sy = bookY + pageH * 0.04;
-  const shh = pageH * 0.92;
-  if (isRight) ctx.fillRect(outerX, sy, spineX - outerX, shh);
-  else ctx.fillRect(spineX, sy, outerX - spineX, shh);
   ctx.restore();
 
-  // Fold shadow riding along the moving paper (darker near the spine).
-  ctx.save();
-  const fg = ctx.createLinearGradient(spineX, 0, outerX, 0);
-  const edge = Math.abs(outerX - spineX);
-  const foldA = 0.4 * (0.4 + 0.6 * lift);
-  if (isRight) {
-    fg.addColorStop(0, `rgba(0,0,0,${foldA})`);
-    fg.addColorStop(Math.min(1, 26 / edge), "rgba(0,0,0,0.04)");
-    fg.addColorStop(1, `rgba(255,255,255,${0.06 * lift})`);
-  } else {
-    fg.addColorStop(0, `rgba(255,255,255,${0.06 * lift})`);
-    fg.addColorStop(Math.max(0, 1 - 26 / edge), "rgba(0,0,0,0.04)");
-    fg.addColorStop(1, `rgba(0,0,0,${foldA})`);
+  // ---- The sheet, column by column ----
+  const bowAmt = quality === "realistic" ? 0.02 : 0.012;
+  const shrink = quality === "realistic" ? 0.02 : 0.012;
+  const isRight = turn.side === "right";
+  for (let i = 0; i < N; i++) {
+    const u = i / (N - 1);
+    const pu = pus[i];
+    const showBack = pu > 0.5;
+    const page = showBack ? backPage : frontPage;
+
+    // Column width from actual neighbour spacing (handles the bend,
+    // where columns bunch up or stretch) — no gaps, no hard steps.
+    const leftX = xs[Math.max(0, i - 1)];
+    const rightX = xs[Math.min(N - 1, i + 1)];
+    const dw = Math.max(
+      0.6,
+      Math.abs(rightX - leftX) / (i === 0 || i === N - 1 ? 1 : 2)
+    );
+    const dx = xs[i] - dw / 2;
+
+    const liftU = Math.sin(pu * Math.PI);
+    const bow = Math.sin(Math.PI * u) * liftU * pageH * bowAmt;
+    const dh = pageH * (1 - Math.sin(Math.PI * u) * liftU * shrink);
+    const dy = bookY + (pageH - dh) / 2 + bow;
+
+    if (page) {
+      const srcW = page.width;
+      // +1 overlap hides sampling seams between slices
+      const slice = Math.min(srcW, Math.ceil(srcW / N) + 1);
+      let frac: number;
+      if (isRight) frac = showBack ? 1 - u : u;
+      else frac = showBack ? u : 1 - u;
+      const sx = Math.max(0, Math.min(srcW - 1, frac * srcW));
+      ctx.drawImage(page.canvas, sx, 0, slice, page.height, dx, dy, dw, dh);
+    } else {
+      drawPaper(ctx, dx, dy, dw, dh, paper, shadeTone(paper));
+    }
   }
-  ctx.fillStyle = fg;
-  ctx.fillRect(Math.min(spineX, outerX), bookY, edge, pageH);
+
+  // ---- Soft fold shading riding the sheet (dark at spine, sheen out) ----
+  ctx.save();
+  if (Math.abs(flapMax - flapMin) > 2) {
+    const fg = ctx.createLinearGradient(spineX, 0, farX, 0);
+    const foldA = 0.16 * (0.35 + 0.65 * lift);
+    fg.addColorStop(0, `rgba(0,0,0,${foldA})`);
+    fg.addColorStop(0.45, "rgba(0,0,0,0.03)");
+    fg.addColorStop(1, `rgba(255,255,255,${0.05 * lift})`);
+    ctx.fillStyle = fg;
+    ctx.fillRect(flapMin, bookY, flapMax - flapMin, pageH);
+  }
   ctx.restore();
 }
 
