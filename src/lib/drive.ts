@@ -62,21 +62,28 @@ export async function fetchDriveFile(
     return res.blob();
   }
 
-  // 2) Same-origin serverless proxy (Vercel /api/drive). On non-Vercel
-  //    hosts this 404s or returns the SPA shell — detect and fall through.
-  let apiError: string | null = null;
+  // 2) Same-origin serverless proxy (Vercel /api/drive). Every outcome is
+  //    recorded so the final error can say exactly which stage failed —
+  //    "function not deployed" and "Google blocked us" need different fixes.
+  let apiNote: string | null = null;
   try {
     const res = await fetch(`/api/drive?id=${encodeURIComponent(id)}`);
+    const ct = res.headers.get("content-type") || "";
+    if (res.ok && !ct.includes("text/html")) return res.blob();
     if (res.ok) {
-      const ct = res.headers.get("content-type") || "";
-      if (!ct.includes("text/html")) return res.blob();
-      apiError = null; // SPA fallback shell (local dev) — try direct next
-    } else if (res.status !== 404) {
-      apiError = await errorMessageFrom(res);
+      apiNote =
+        "the /api/drive route returned the app page instead of the file (the serverless function is not deployed on this domain)";
+    } else if (res.status === 404) {
+      apiNote = "no /api/drive function found on this deployment (404)";
+    } else {
+      apiNote =
+        (await errorMessageFrom(res)) ||
+        `the /api/drive function failed with HTTP ${res.status}`;
     }
   } catch {
-    /* no /api route here (plain Vite dev) — fall through to direct */
+    apiNote = "the /api/drive request itself failed (network)";
   }
+  const triedApi = apiNote ? `/api/drive → ${apiNote}; ` : "";
 
   // 3) Direct public download link.
   const url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(
@@ -87,21 +94,18 @@ export async function fetchDriveFile(
     res = await fetch(url);
   } catch {
     throw new Error(
-      apiError ||
-        `Couldn't reach Google Drive for "${filename}". Check the file is shared as “Anyone with the link”, or configure VITE_DRIVE_PROXY.`
+      `Couldn't open "${filename}" from Google Drive. Tried: ${triedApi}direct download link → blocked by the browser (CORS). The fix is deploying the /api/drive Vercel function shipped in this repo (check the deployment includes it), or setting VITE_DRIVE_PROXY.`
     );
   }
   if (!res.ok) {
     throw new Error(
-      apiError ||
-        `Could not retrieve "${filename}" from Google Drive (HTTP ${res.status}). Check the file is shared as “Anyone with the link”.`
+      `Couldn't open "${filename}" from Google Drive. Tried: ${triedApi}direct download link → HTTP ${res.status} (check the file is shared as “Anyone with the link”).`
     );
   }
   const ct = res.headers.get("content-type") || "";
   if (ct.includes("text/html")) {
     throw new Error(
-      apiError ||
-        `Google returned a web page instead of "${filename}" — the file is probably too large for direct download (confirmation interstitial) or not shared publicly. Share it as “Anyone with the link” and keep it under ~100MB, or configure VITE_DRIVE_PROXY.`
+      `Couldn't open "${filename}" from Google Drive. Tried: ${triedApi}direct download link → Google returned a web page instead of the file (confirmation interstitial — usually files over ~100MB — or not shared publicly).`
     );
   }
   return res.blob();

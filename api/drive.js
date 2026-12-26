@@ -15,10 +15,13 @@
 //   (alt=media), which handles large files without interstitials.
 //   Without it, the public download link of a file shared as
 //   "Anyone with the link" is used.
+//
+// ESM (.js) because this package is `"type": "module"` — the canonical
+// Vercel function format.
 
 import { Readable } from "node:stream";
 
-export const maxDuration = 60;
+export const config = { maxDuration: 60 };
 
 const ID_RE = /^[0-9A-Za-z_-]{10,64}$/;
 
@@ -161,3 +164,4 @@ export default async function handler(req, res) {
     }
   }
 }
+
