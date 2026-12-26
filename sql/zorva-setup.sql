@@ -20,6 +20,10 @@
 -- 1. TABLES
 -- ---------------------------------------------------------------------
 
+-- NOTE: if this project already ran an earlier version of this
+-- script, also run sql/migration-catalog-overhaul.sql afterwards
+-- (idempotent; adds volumes, keyword join tables, extra metadata
+-- columns, story-organization tables and the covers storage bucket).
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   username text not null unique,

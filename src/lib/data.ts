@@ -1,12 +1,16 @@
 import { supabase, local, isSupabaseConfigured } from "./store";
-import type {
-  GenreDef,
-  PublisherDef,
-  FranchiseDef,
-  TitleDef,
-  SeriesDef,
-  IssueDef,
-  LocalCatalog,
+import {
+  normalizeCatalog,
+  slugifyText,
+  type GenreDef,
+  type PublisherDef,
+  type FranchiseDef,
+  type KeywordDef,
+  type TitleDef,
+  type SeriesDef,
+  type VolumeDef,
+  type IssueDef,
+  type LocalCatalog,
 } from "./store";
 
 /* ------------------------------------------------------------------ */
@@ -17,8 +21,10 @@ export interface Catalog {
   genres: GenreDef[];
   publishers: PublisherDef[];
   franchises: FranchiseDef[];
+  keywords: KeywordDef[];
   titles: TitleDef[];
   series: SeriesDef[];
+  volumes: VolumeDef[];
   issues: IssueDef[];
 }
 
@@ -34,9 +40,10 @@ type Row = Record<string, unknown>;
  * the join tables) into the app's camelCase catalog shape.
  *
  * Security: RLS lets the public read only `status = 'published'` catalog
- * rows; admins read everything. If the schema has not been applied yet,
- * every query degrades to an empty list — the UI shows an honest empty
- * shelf instead of crashing or inventing content.
+ * rows; admins read everything. If the schema (or the catalog-overhaul
+ * migration) has not been applied yet, the missing tables/columns simply
+ * degrade to empty lists — the UI shows an honest empty shelf instead of
+ * crashing or inventing content.
  */
 export async function getCatalog(): Promise<Catalog> {
   if (supabase) {
@@ -47,36 +54,79 @@ export async function getCatalog(): Promise<Catalog> {
       franchisesR,
       titlesR,
       seriesR,
+      volumesR,
       issuesR,
       titleGenresR,
       issueGenresR,
       issueCreatorsR,
       fileAssetsR,
       coverAssetsR,
+      keywordsR,
+      titleKeywordsR,
+      seriesKeywordsR,
+      volumeKeywordsR,
+      issueKeywordsR,
+      charactersR,
+      creatorsR,
+      titleCharactersR,
+      titleCreatorsR,
+      issueCharactersR,
+      storyArcsR,
+      storyArcIssuesR,
     ] = await Promise.all([
       sb.from("genres").select("id,name").order("name"),
       sb.from("publishers").select("id,name").order("name"),
       sb.from("franchises").select("id,name").order("name"),
       sb.from("titles").select("*").order("name"),
       sb.from("series").select("*").order("sort_order"),
+      sb.from("volumes").select("*").order("sort_order"),
       sb.from("issues").select("*").order("display_order"),
       sb.from("title_genres").select("title_id,genre_id"),
       sb.from("issue_genres").select("issue_id,genre_id"),
       sb.from("issue_creators").select("issue_id,creator:creators(name)"),
       sb.from("file_assets").select("*"),
       sb.from("cover_assets").select("id,storage_path"),
+      sb.from("keywords").select("id,name"),
+      sb.from("title_keywords").select("title_id,keyword_id"),
+      sb.from("series_keywords").select("series_id,keyword_id"),
+      sb.from("volume_keywords").select("volume_id,keyword_id"),
+      sb.from("issue_keywords").select("issue_id,keyword_id"),
+      sb.from("characters").select("id,name"),
+      sb.from("creators").select("id,name"),
+      sb.from("title_characters").select("title_id,character_id"),
+      sb.from("title_creators").select("title_id,creator_id"),
+      sb.from("issue_characters").select("issue_id,character_id"),
+      sb.from("story_arcs").select("id,name"),
+      sb.from("story_arc_issues").select("arc_id,issue_id,position"),
     ]);
+
+    // Publisher slug/description columns arrive with the overhaul
+    // migration; probe before selecting them so older schemas still work.
+    const pubExtraById = new Map<string, { slug: string; description: string }>();
+    {
+      const probe = await sb.from("publishers").select("slug,description").limit(1);
+      if (!probe.error) {
+        const { data } = await sb.from("publishers").select("id,slug,description");
+        for (const r of (data ?? []) as Row[]) {
+          pubExtraById.set(r.id as string, {
+            slug: (r.slug as string) || "",
+            description: (r.description as string) || "",
+          });
+        }
+      }
+    }
 
     const rows = <T = Row>(r: { data: unknown }): T[] =>
       (Array.isArray(r.data) ? (r.data as T[]) : []) as T[];
 
-    // Cover reference → usable URL only when it is a real http(s) URL.
-    // Local-storage keys are not publicly resolvable, so they map to null
-    // and the UI renders a designed placeholder instead of a broken image.
+    // Cover reference → usable URL only when it is a real http(s) URL or
+    // an inline image. Local-storage keys are not publicly resolvable,
+    // so they map to null and the UI renders a designed placeholder
+    // instead of a broken image.
     const coverUrl = new Map<string, string>();
     for (const c of rows<Row>(coverAssetsR)) {
       const path = c.storage_path as string | null;
-      if (typeof path === "string" && /^https?:\/\//i.test(path)) {
+      if (typeof path === "string" && /^(https?:|data:image)/i.test(path)) {
         coverUrl.set(c.id as string, path);
       }
     }
@@ -85,18 +135,68 @@ export async function getCatalog(): Promise<Catalog> {
       return coverUrl.get(v) ?? null;
     };
 
-    const titleGenres = new Map<string, string[]>();
-    for (const r of rows<Row>(titleGenresR)) {
-      const list = titleGenres.get(r.title_id as string) ?? [];
-      list.push(r.genre_id as string);
-      titleGenres.set(r.title_id as string, list);
+    const linkMap = (joinRows: Row[], fk: string, lk: string) => {
+      const m = new Map<string, string[]>();
+      for (const r of joinRows) {
+        const key = r[fk] as string;
+        const val = r[lk] as string;
+        if (!key || !val) continue;
+        const list = m.get(key) ?? [];
+        list.push(val);
+        m.set(key, list);
+      }
+      return m;
+    };
+
+    const titleGenres = linkMap(rows<Row>(titleGenresR), "title_id", "genre_id");
+    const issueGenres = linkMap(rows<Row>(issueGenresR), "issue_id", "genre_id");
+
+    const keywordNameById = new Map<string, string>();
+    for (const k of rows<Row>(keywordsR)) {
+      keywordNameById.set(k.id as string, k.name as string);
     }
-    const issueGenres = new Map<string, string[]>();
-    for (const r of rows<Row>(issueGenresR)) {
-      const list = issueGenres.get(r.issue_id as string) ?? [];
-      list.push(r.genre_id as string);
-      issueGenres.set(r.issue_id as string, list);
-    }
+    const kwNames = (joinRows: Row[], fk: string) => {
+      const m = new Map<string, string[]>();
+      for (const r of joinRows) {
+        const name = keywordNameById.get(r.keyword_id as string);
+        if (!name) continue;
+        const list = m.get(r[fk] as string) ?? [];
+        list.push(name);
+        m.set(r[fk] as string, list);
+      }
+      return m;
+    };
+    const titleKeywords = kwNames(rows<Row>(titleKeywordsR), "title_id");
+    const seriesKeywords = kwNames(rows<Row>(seriesKeywordsR), "series_id");
+    const volumeKeywords = kwNames(rows<Row>(volumeKeywordsR), "volume_id");
+    const issueKeywords = kwNames(rows<Row>(issueKeywordsR), "issue_id");
+
+    const characterNameById = new Map<string, string>(
+      rows<Row>(charactersR).map((c) => [c.id as string, c.name as string])
+    );
+    const creatorNameById = new Map<string, string>(
+      rows<Row>(creatorsR).map((c) => [c.id as string, c.name as string])
+    );
+    const namesByJoin = (joinRows: Row[], fk: string, lk: string, nameById: Map<string, string>) => {
+      const m = new Map<string, string[]>();
+      for (const r of joinRows) {
+        const name = nameById.get(r[lk] as string);
+        if (!name) continue;
+        const list = m.get(r[fk] as string) ?? [];
+        list.push(name);
+        m.set(r[fk] as string, list);
+      }
+      return m;
+    };
+    const titleCharacters = namesByJoin(rows<Row>(titleCharactersR), "title_id", "character_id", characterNameById);
+    const titleCreators = namesByJoin(rows<Row>(titleCreatorsR), "title_id", "creator_id", creatorNameById);
+    const issueCharacters = namesByJoin(rows<Row>(issueCharactersR), "issue_id", "character_id", characterNameById);
+
+    const arcNameById = new Map<string, string>(
+      rows<Row>(storyArcsR).map((a) => [a.id as string, a.name as string])
+    );
+    const issueArcs = namesByJoin(rows<Row>(storyArcIssuesR), "issue_id", "arc_id", arcNameById);
+
     const issueCreators = new Map<string, string[]>();
     for (const r of rows<Row>(issueCreatorsR)) {
       const creator = r.creator as Row | Row[] | null;
@@ -124,6 +224,7 @@ export async function getCatalog(): Promise<Catalog> {
       id: t.id as string,
       slug: t.slug as string,
       name: t.name as string,
+      altTitle: (t.alt_title as string) || "",
       description: (t.description as string) || "",
       synopsis: (t.synopsis as string) || "",
       franchiseId: isUuid(t.franchise_id) ? (t.franchise_id as string) : null,
@@ -131,9 +232,15 @@ export async function getCatalog(): Promise<Catalog> {
         ? (t.primary_publisher_id as string)
         : null,
       coverAssetId: coverRef(t.cover_asset_id),
+      bannerUrl: coverRef(t.banner_asset_id),
+      language: (t.language as string) || "en",
       status: (t.status as TitleDef["status"]) || "draft",
       featured: Boolean(t.featured),
+      sortOrder: (t.sort_order as number) || 0,
       genreIds: titleGenres.get(t.id as string) ?? [],
+      keywords: titleKeywords.get(t.id as string) ?? [],
+      characterNames: titleCharacters.get(t.id as string) ?? [],
+      creatorNames: titleCreators.get(t.id as string) ?? [],
     }));
 
     const series: SeriesDef[] = rows<Row>(seriesR).map((s) => ({
@@ -144,16 +251,31 @@ export async function getCatalog(): Promise<Catalog> {
       startYear: (s.start_year as number) || null,
       endYear: (s.end_year as number) || null,
       publisherId: isUuid(s.publisher_id) ? (s.publisher_id as string) : null,
+      imprint: (s.imprint as string) || "",
       format: (s.format as string) || "ongoing",
       description: (s.description as string) || "",
       coverAssetId: coverRef(s.cover_asset_id),
       status: (s.status as string) || "draft",
       sortOrder: (s.sort_order as number) || 0,
+      keywords: seriesKeywords.get(s.id as string) ?? [],
+    }));
+
+    const volumes: VolumeDef[] = rows<Row>(volumesR).map((v) => ({
+      id: v.id as string,
+      seriesId: v.series_id as string,
+      name: v.name as string,
+      volumeNumber: (v.volume_number as string) || null,
+      description: (v.description as string) || "",
+      coverAssetId: coverRef(v.cover_asset_id),
+      status: (v.status as string) || "draft",
+      sortOrder: (v.sort_order as number) || 0,
+      keywords: volumeKeywords.get(v.id as string) ?? [],
     }));
 
     const issues: IssueDef[] = rows<Row>(issuesR).map((i) => ({
       id: i.id as string,
       seriesId: i.series_id as string,
+      volumeId: isUuid(i.volume_id) ? (i.volume_id as string) : null,
       issueNumber: i.issue_number as string,
       issueTitle: (i.issue_title as string) || "",
       publicationDate: (i.publication_date as string) || null,
@@ -163,26 +285,44 @@ export async function getCatalog(): Promise<Catalog> {
       coverAssetId: coverRef(i.cover_asset_id),
       status: (i.status as string) || "draft",
       genreIds: issueGenres.get(i.id as string) ?? [],
+      keywords: issueKeywords.get(i.id as string) ?? [],
+      characterNames: issueCharacters.get(i.id as string) ?? [],
       creatorNames: issueCreators.get(i.id as string) ?? [],
+      storyArcs: issueArcs.get(i.id as string) ?? [],
       fileAsset: fileByIssue.get(i.id as string) ?? null,
     }));
 
     return {
       genres: rows<GenreDef>(genresR),
-      publishers: rows<PublisherDef>(publishersR),
+      publishers: rows<PublisherDef>(publishersR).map((p) => ({
+        id: p.id,
+        name: p.name,
+        slug: pubExtraById.get(p.id)?.slug || slugifyText(p.name) || p.id,
+        description: pubExtraById.get(p.id)?.description || "",
+      })),
       franchises: rows<FranchiseDef>(franchisesR),
+      keywords: rows<KeywordDef>(keywordsR).map((k) => ({
+        id: k.id,
+        name: k.name,
+        slug: slugifyText(k.name),
+      })),
       titles,
       series,
+      volumes,
       issues,
     };
   }
-  const stored = (await local!.getCatalog()) as LocalCatalog;
+  const stored = normalizeCatalog(
+    (await local!.getCatalog()) as Partial<LocalCatalog>
+  );
   return {
     genres: stored.genres,
     publishers: stored.publishers,
     franchises: stored.franchises,
+    keywords: stored.keywords,
     titles: stored.titles,
     series: stored.series,
+    volumes: stored.volumes,
     issues: stored.issues,
   };
 }
@@ -190,16 +330,20 @@ export async function getCatalog(): Promise<Catalog> {
 /**
  * Persists an edited catalog.
  *
- * • Supabase mode: syncs titles / series / issues (+ genre links, creators
- *   and file references) to Postgres. Writes are protected by RLS admin
- *   policies (`is_admin()`), so a non-admin cannot persist anything.
- *   Non-UUID placeholder ids (fresh drafts) are inserted and the returned
- *   UUIDs are used for dependent rows. Rows removed in the editor are
- *   deleted. Reference tables (genres/publishers/franchises) are created
- *   by name when missing.
- * • Local mode: writes the whole catalog to IndexedDB.
+ * • Supabase mode: syncs titles / series / volumes / issues (+ genre,
+ *   keyword, people, story-arc links, cover assets and Drive file
+ *   references) to Postgres. Writes are protected by RLS admin policies
+ *   (`is_admin()`), so a non-admin cannot persist anything. Non-UUID
+ *   placeholder ids (fresh drafts) are inserted and the returned UUIDs
+ *   are used for dependent rows. Rows removed in the editor are deleted.
+ *   Reference tables (genres/publishers/franchises/keywords) are created
+ *   by name when missing. Columns/tables added by the catalog-overhaul
+ *   migration are probed first — until the migration runs, saves keep
+ *   working without them.
+ * • Local mode: writes the whole (normalized) catalog to IndexedDB.
  */
-export async function saveCatalog(c: LocalCatalog) {
+export async function saveCatalog(rawCatalog: LocalCatalog) {
+  const c = normalizeCatalog(rawCatalog);
   if (!supabase) {
     await local!.setCatalog(c);
     return;
@@ -243,20 +387,198 @@ export async function saveCatalog(c: LocalCatalog) {
   const mapId = (m: Map<string, string>, v: string | null): string | null =>
     v ? (m.get(v) ?? (isUuid(v) ? v : null)) : null;
 
+  // Publisher slug/description + stale-reference cleanup (best-effort:
+  // columns arrive with the overhaul migration).
+  try {
+    const probe = await sb.from("publishers").select("slug,description").limit(1);
+    if (!probe.error) {
+      for (const p of c.publishers) {
+        const real = publisherIds.get(p.id) ?? (isUuid(p.id) ? p.id : null);
+        if (!real) continue;
+        await sb
+          .from("publishers")
+          .update({ slug: p.slug || slugifyText(p.name), description: p.description || null })
+          .eq("id", real);
+      }
+    }
+  } catch { /* pre-migration schema */ }
+  for (const [table, keepMap] of [
+    ["publishers", publisherIds],
+    ["genres", genreIds],
+  ] as const) {
+    try {
+      const { data: dbRows } = await sb.from(table).select("id");
+      const keep = new Set(keepMap.values());
+      const stale = (dbRows ?? [])
+        .map((r: Row) => r.id as string)
+        .filter((id) => !keep.has(id));
+      if (stale.length) await sb.from(table).delete().in("id", stale);
+    } catch { /* best-effort */ }
+  }
+
+  // Cover assets: URL values upsert into cover_assets so the FK columns
+  // stay clean UUIDs. UUID values pass through; anything else is dropped.
+  const coverIdByValue = new Map<string, string | null>();
+  const resolveCover = async (value: string | null | undefined): Promise<string | null> => {
+    if (!value) return null;
+    if (isUuid(value)) return value;
+    if (!/^(https?:|data:image)/i.test(value)) return null;
+    if (coverIdByValue.has(value)) return coverIdByValue.get(value) ?? null;
+    let id: string | null = null;
+    try {
+      const { data: found } = await sb
+        .from("cover_assets")
+        .select("id")
+        .eq("storage_path", value)
+        .limit(1);
+      id = (found?.[0]?.id as string) || null;
+      if (!id) {
+        const { data: ins } = await sb
+          .from("cover_assets")
+          .insert({ storage_path: value })
+          .select("id")
+          .single();
+        id = (ins?.id as string) || null;
+      }
+    } catch { /* best-effort */ }
+    coverIdByValue.set(value, id);
+    return id;
+  };
+
+  // Keywords: ensure registry rows by slug, remember slug -> id.
+  const keywordIdBySlug = new Map<string, string>();
+  try {
+    const { data: existingKw } = await sb.from("keywords").select("id,name");
+    const bySlug = new Map<string, string>();
+    (existingKw ?? []).forEach((r: Row) => {
+      const slug = slugifyText(r.name as string);
+      bySlug.set(slug, r.id as string);
+      keywordIdBySlug.set(slug, r.id as string);
+    });
+    const wanted = new Map<string, string>(); // slug -> display name
+    const collect = (names: string[]) => {
+      for (const n of names) {
+        const slug = slugifyText(n);
+        if (slug && !wanted.has(slug)) wanted.set(slug, n.trim());
+      }
+    };
+    c.titles.forEach((t) => collect(t.keywords));
+    c.series.forEach((s) => collect(s.keywords));
+    c.volumes.forEach((v) => collect(v.keywords));
+    c.issues.forEach((i) => collect(i.keywords));
+    for (const [slug, name] of wanted) {
+      let id = bySlug.get(slug);
+      if (!id) {
+        const { data: ins } = await sb.from("keywords").insert({ name }).select("id").single();
+        id = (ins?.id as string) || "";
+      }
+      if (id) keywordIdBySlug.set(slug, id);
+    }
+    // Unreferenced registry rows are pruned (keyword manager deletes).
+    const keepIds = new Set(keywordIdBySlug.values());
+    const dbIds = (existingKw ?? []).map((r: Row) => r.id as string);
+    const staleKw = dbIds.filter((id) => !keepIds.has(id));
+    // Only prune when the wanted set was fully resolved from this save.
+    if (staleKw.length && wanted.size > 0) {
+      await sb.from("keywords").delete().in("id", staleKw);
+    }
+  } catch { /* pre-migration schema: keyword sync is best-effort */ }
+
+  const replaceKeywords = async (
+    table: string,
+    fkCol: string,
+    fkVal: string,
+    names: string[]
+  ) => {
+    try {
+      await sb.from(table).delete().eq(fkCol, fkVal);
+      const ids = names
+        .map((n) => keywordIdBySlug.get(slugifyText(n)))
+        .filter(Boolean) as string[];
+      if (ids.length) {
+        await (sb.from(table) as any).insert(ids.map((keyword_id) => ({ [fkCol]: fkVal, keyword_id })));
+      }
+    } catch { /* best-effort */ }
+  };
+
+  // People + story arcs (ensure-by-name with caches).
+  const personCache = new Map<string, string | null>();
+  const ensurePerson = async (
+    table: "creators" | "characters",
+    name: string
+  ): Promise<string | null> => {
+    const key = `${table}:${name.toLowerCase()}`;
+    if (personCache.has(key)) return personCache.get(key) ?? null;
+    let id: string | null = null;
+    try {
+      const { data: found } = await sb.from(table).select("id").ilike("name", name).limit(1);
+      id = (found?.[0]?.id as string) || null;
+      if (!id) {
+        const { data: created } = await sb.from(table).insert({ name }).select("id").single();
+        id = (created?.id as string) || null;
+      }
+    } catch { /* best-effort */ }
+    personCache.set(key, id);
+    return id;
+  };
+  const replacePeople = async (
+    table: string,
+    fkCol: string,
+    fkVal: string,
+    kind: "creators" | "characters",
+    names: string[]
+  ) => {
+    const linkCol = kind === "creators" ? "creator_id" : "character_id";
+    try {
+      await sb.from(table).delete().eq(fkCol, fkVal);
+      for (const name of names) {
+        const pid = await ensurePerson(kind, name);
+        if (pid) await (sb.from(table) as any).insert({ [fkCol]: fkVal, [linkCol]: pid });
+      }
+    } catch { /* best-effort */ }
+  };
+  const arcCache = new Map<string, string | null>();
+  const ensureArc = async (name: string): Promise<string | null> => {
+    const key = name.toLowerCase();
+    if (arcCache.has(key)) return arcCache.get(key) ?? null;
+    let id: string | null = null;
+    try {
+      const { data: found } = await sb.from("story_arcs").select("id").ilike("name", name).limit(1);
+      id = (found?.[0]?.id as string) || null;
+      if (!id) {
+        const { data: created } = await sb.from("story_arcs").insert({ name }).select("id").single();
+        id = (created?.id as string) || null;
+      }
+    } catch { /* best-effort */ }
+    arcCache.set(key, id);
+    return id;
+  };
+
+  // Column probes for migration-added columns.
+  const hasTitleExtras = !(await sb.from("titles").select("banner_asset_id").limit(1)).error;
+  const hasSeriesImprint = !(await sb.from("series").select("imprint").limit(1)).error;
+  const hasIssueVolume = !(await sb.from("issues").select("volume_id").limit(1)).error;
+
   // --- Titles -------------------------------------------------------------
   const titleIdMap = new Map<string, string>();
   for (const t of c.titles) {
-    const payload = {
+    const payload: Record<string, unknown> = {
       slug: t.slug,
       name: t.name,
       description: t.description || null,
       synopsis: t.synopsis || null,
       franchise_id: mapId(franchiseIds, t.franchiseId),
       primary_publisher_id: mapId(publisherIds, t.primaryPublisherId),
-      cover_asset_id: isUuid(t.coverAssetId) ? t.coverAssetId : null,
+      cover_asset_id: await resolveCover(t.coverAssetId),
       status: t.status,
       featured: t.featured,
     };
+    if (hasTitleExtras) {
+      payload.banner_asset_id = await resolveCover(t.bannerUrl);
+      payload.alt_title = t.altTitle || null;
+      payload.language = t.language || "en";
+      payload.sort_order = t.sortOrder ?? 0;
+    }
     if (isUuid(t.id)) {
       const { error } = await sb.from("titles").update(payload).eq("id", t.id);
       if (error) throw new Error("Could not save title changes.");
@@ -281,7 +603,7 @@ export async function saveCatalog(c: LocalCatalog) {
   }
   const mapTitle = (id: string) => titleIdMap.get(id) ?? (isUuid(id) ? id : null);
 
-  // Title ↔ genres (replace links for every saved title).
+  // Title ↔ genres / keywords / people (replace links for every saved title).
   for (const t of c.titles) {
     const realTitle = mapTitle(t.id);
     if (!realTitle) continue;
@@ -291,14 +613,17 @@ export async function saveCatalog(c: LocalCatalog) {
       .filter(Boolean)
       .map((genre_id) => ({ title_id: realTitle, genre_id: genre_id as string }));
     if (links.length) await sb.from("title_genres").insert(links);
+    await replaceKeywords("title_keywords", "title_id", realTitle, t.keywords);
+    await replacePeople("title_characters", "title_id", realTitle, "characters", t.characterNames);
+    await replacePeople("title_creators", "title_id", realTitle, "creators", t.creatorNames);
   }
 
-  // --- Series -------------------------------------------------------------
+  // --- Series (publication runs) ------------------------------------------
   const seriesIdMap = new Map<string, string>();
   for (const s of c.series) {
     const realTitle = mapTitle(s.titleId);
     if (!realTitle) continue;
-    const payload = {
+    const payload: Record<string, unknown> = {
       title_id: realTitle,
       name: s.name,
       volume_number: s.volumeNumber,
@@ -307,10 +632,11 @@ export async function saveCatalog(c: LocalCatalog) {
       publisher_id: mapId(publisherIds, s.publisherId),
       format: s.format || "ongoing",
       description: s.description || null,
-      cover_asset_id: isUuid(s.coverAssetId) ? s.coverAssetId : null,
+      cover_asset_id: await resolveCover(s.coverAssetId),
       status: s.status || "draft",
       sort_order: s.sortOrder ?? 0,
     };
+    if (hasSeriesImprint) payload.imprint = s.imprint || null;
     if (isUuid(s.id)) {
       const { error } = await sb.from("series").update(payload).eq("id", s.id);
       if (error) throw new Error("Could not save series changes.");
@@ -335,13 +661,66 @@ export async function saveCatalog(c: LocalCatalog) {
   }
   const mapSeries = (id: string) =>
     seriesIdMap.get(id) ?? (isUuid(id) ? id : null);
+  for (const s of c.series) {
+    const real = mapSeries(s.id);
+    if (real) await replaceKeywords("series_keywords", "series_id", real, s.keywords);
+  }
 
-  // --- Issues (+ genres, creators, file asset) ----------------------------
+  // --- Volumes --------------------------------------------------------------
+  const volumeIdMap = new Map<string, string>();
+  try {
+    for (const v of c.volumes) {
+      const realSeries = mapSeries(v.seriesId);
+      if (!realSeries) continue;
+      const payload = {
+        series_id: realSeries,
+        name: v.name || v.volumeNumber || "Volume",
+        volume_number: v.volumeNumber,
+        description: v.description || null,
+        cover_asset_id: await resolveCover(v.coverAssetId),
+        status: v.status || "draft",
+        sort_order: v.sortOrder ?? 0,
+      };
+      if (isUuid(v.id)) {
+        const { error } = await sb.from("volumes").update(payload).eq("id", v.id);
+        if (error) throw new Error("Could not save volume changes.");
+        volumeIdMap.set(v.id, v.id);
+      } else {
+        const { data, error } = await sb
+          .from("volumes")
+          .insert(payload)
+          .select("id")
+          .single();
+        if (error || !data) throw new Error("Could not create the volume.");
+        volumeIdMap.set(v.id, data.id as string);
+      }
+    }
+    const { data: dbVolumes } = await sb.from("volumes").select("id");
+    const keep = new Set(volumeIdMap.values());
+    const stale = (dbVolumes ?? [])
+      .map((r: Row) => r.id as string)
+      .filter((id) => !keep.has(id));
+    if (stale.length) await sb.from("volumes").delete().in("id", stale);
+    for (const v of c.volumes) {
+      const real = volumeIdMap.get(v.id) ?? (isUuid(v.id) ? v.id : null);
+      if (real) await replaceKeywords("volume_keywords", "volume_id", real, v.keywords);
+    }
+  } catch (e) {
+    // Volumes arrive with the overhaul migration; until then the rest of
+    // the catalog must keep saving. Re-thrown only when the table exists
+    // but a write genuinely failed (probe distinguishes the two).
+    const probe = await sb.from("volumes").select("id").limit(1);
+    if (!probe.error) throw e;
+  }
+  const mapVolume = (id: string | null): string | null =>
+    id ? (volumeIdMap.get(id) ?? (isUuid(id) ? id : null)) : null;
+
+  // --- Issues (+ genres, keywords, people, arcs, file asset) ----------------
   const issueIdMap = new Map<string, string>();
   for (const i of c.issues) {
     const realSeries = mapSeries(i.seriesId);
     if (!realSeries) continue;
-    const payload = {
+    const payload: Record<string, unknown> = {
       series_id: realSeries,
       issue_number: i.issueNumber,
       issue_title: i.issueTitle || null,
@@ -349,9 +728,10 @@ export async function saveCatalog(c: LocalCatalog) {
       display_order: i.displayOrder ?? 0,
       description: i.description || null,
       page_count: i.pageCount,
-      cover_asset_id: isUuid(i.coverAssetId) ? i.coverAssetId : null,
+      cover_asset_id: await resolveCover(i.coverAssetId),
       status: i.status || "draft",
     };
+    if (hasIssueVolume) payload.volume_id = mapVolume(i.volumeId);
     let realId: string;
     if (isUuid(i.id)) {
       const { error } = await sb.from("issues").update(payload).eq("id", i.id);
@@ -375,27 +755,19 @@ export async function saveCatalog(c: LocalCatalog) {
       .map((genre_id) => ({ issue_id: realId, genre_id: genre_id as string }));
     if (glinks.length) await sb.from("issue_genres").insert(glinks);
 
-    await sb.from("issue_creators").delete().eq("issue_id", realId);
-    for (const name of i.creatorNames) {
-      let creatorId: string | null = null;
-      const { data: found } = await sb
-        .from("creators")
-        .select("id")
-        .ilike("name", name)
-        .limit(1);
-      creatorId = (found?.[0]?.id as string) || null;
-      if (!creatorId) {
-        const { data: created } = await sb
-          .from("creators")
-          .insert({ name })
-          .select("id")
-          .single();
-        creatorId = (created?.id as string) || null;
+    await replaceKeywords("issue_keywords", "issue_id", realId, i.keywords);
+    await replacePeople("issue_creators", "issue_id", realId, "creators", i.creatorNames);
+    await replacePeople("issue_characters", "issue_id", realId, "characters", i.characterNames);
+    try {
+      await sb.from("story_arc_issues").delete().eq("issue_id", realId);
+      let pos = 0;
+      for (const arcName of i.storyArcs) {
+        const arcId = await ensureArc(arcName);
+        if (arcId) {
+          await sb.from("story_arc_issues").insert({ arc_id: arcId, issue_id: realId, position: pos++ });
+        }
       }
-      if (creatorId) {
-        await sb.from("issue_creators").insert({ issue_id: realId, creator_id: creatorId });
-      }
-    }
+    } catch { /* best-effort */ }
 
     await sb.from("file_assets").delete().eq("issue_id", realId);
     if (i.fileAsset?.externalFileId) {
@@ -416,10 +788,26 @@ export async function saveCatalog(c: LocalCatalog) {
       .filter((id) => !keep.has(id));
     if (stale.length) await sb.from("issues").delete().in("id", stale);
   }
+
+  // Audit trail (best-effort; RLS may restrict inserts to the actor).
+  try {
+    const { data: userData } = await sb.auth.getUser();
+    await sb.from("audit_logs").insert({
+      actor_id: userData?.user?.id ?? null,
+      action: "catalog_save",
+      entity: "catalog",
+      detail: {
+        titles: c.titles.length,
+        series: c.series.length,
+        volumes: c.volumes.length,
+        issues: c.issues.length,
+      },
+    });
+  } catch { /* best-effort */ }
 }
 
 /* ------------------------------------------------------------------ */
-/* Title / Series / Issue lookups                                      */
+/* Title / Series / Volume / Issue lookups + hierarchy helpers         */
 /* ------------------------------------------------------------------ */
 
 export async function getTitles() {
@@ -433,7 +821,7 @@ export function getTitleBySlug(c: Catalog, slug: string) {
 export function getSeriesForTitle(c: Catalog, titleId: string) {
   return c.series
     .filter((s) => s.titleId === titleId)
-    .sort((a, b) => (a.startYear ?? 0) - (b.startYear ?? 0));
+    .sort((a, b) => (a.startYear ?? 0) - (b.startYear ?? 0) || a.sortOrder - b.sortOrder);
 }
 
 export function getIssuesForSeries(c: Catalog, seriesId: string) {
@@ -445,6 +833,75 @@ export function getIssuesForSeries(c: Catalog, seriesId: string) {
 export function getIssueById(c: Catalog, id: string) {
   return c.issues.find((i) => i.id === id);
 }
+
+export function getSeriesById(c: Catalog, id: string) {
+  return c.series.find((s) => s.id === id);
+}
+
+export function getVolumeById(c: Catalog, id: string) {
+  return c.volumes.find((v) => v.id === id);
+}
+
+export function getVolumesForSeries(c: Catalog, seriesId: string) {
+  return c.volumes
+    .filter((v) => v.seriesId === seriesId)
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+}
+
+export function getIssuesForVolume(c: Catalog, volumeId: string) {
+  return c.issues
+    .filter((i) => i.volumeId === volumeId)
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+}
+
+/** Issues that sit directly under a run (no volume). */
+export function getDirectIssuesForSeries(c: Catalog, seriesId: string) {
+  return c.issues
+    .filter((i) => i.seriesId === seriesId && !i.volumeId)
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+}
+
+export function countIssuesForSeries(c: Catalog, seriesId: string) {
+  return c.issues.filter((i) => i.seriesId === seriesId).length;
+}
+
+export function countIssuesForVolume(c: Catalog, volumeId: string) {
+  return c.issues.filter((i) => i.volumeId === volumeId).length;
+}
+
+export function getTitleForSeries(c: Catalog, seriesId: string) {
+  const s = getSeriesById(c, seriesId);
+  return s ? c.titles.find((t) => t.id === s.titleId) || null : null;
+}
+
+/** The publisher a run belongs to (its own, else its title's). */
+export function getPublisherForSeries(c: Catalog, series: SeriesDef): PublisherDef | null {
+  const pid = series.publisherId || c.titles.find((t) => t.id === series.titleId)?.primaryPublisherId;
+  return pid ? c.publishers.find((p) => p.id === pid) ?? null : null;
+}
+
+export function getPublisherForTitle(c: Catalog, title: TitleDef): PublisherDef | null {
+  if (title.primaryPublisherId) {
+    const p = c.publishers.find((x) => x.id === title.primaryPublisherId);
+    if (p) return p;
+  }
+  for (const s of c.series) {
+    if (s.titleId === title.id && s.publisherId) {
+      const p = c.publishers.find((x) => x.id === s.publisherId);
+      if (p) return p;
+    }
+  }
+  return null;
+}
+
+/** Titles published by a publisher (directly or via any of their runs). */
+export function getTitlesForPublisher(c: Catalog, publisherId: string): TitleDef[] {
+  const ids = new Set<string>();
+  for (const t of c.titles) if (t.primaryPublisherId === publisherId) ids.add(t.id);
+  for (const s of c.series) if (s.publisherId === publisherId) ids.add(s.titleId);
+  return c.titles.filter((t) => ids.has(t.id));
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Preferences                                                        */

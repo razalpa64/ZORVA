@@ -62,6 +62,8 @@ require an admin role verified in the database (`is_admin()`).
    the 9 genres, and deletes any demo titles from earlier builds.
    (Prefer the classic split-file route? `sql/schema.sql` is kept in sync —
    run it instead; both paths end at the same schema.)
+   Then also run [`sql/migration-catalog-overhaul.sql`](sql/migration-catalog-overhaul.sql)
+   (volumes, keyword joins, extra metadata, covers bucket).
 3. (Optional, recommended) **Authentication → Providers → Email**: keep
    “Confirm email” **on** for production. The app handles both modes and
    tells the user to check their inbox when confirmation is pending.
@@ -102,7 +104,16 @@ There is **no admin button or admin signup anywhere in the public UI**.
 2. `/admin` → **Titles** → create a title (draft) → **Series** → add a run →
    **Issues** → create an issue and paste the Drive reference.
 3. Set statuses to **published**. RLS then exposes exactly those rows.
-4. Streaming needs no extra backend on Vercel: the repo ships an
+4. (Existing projects) run `sql/migration-catalog-overhaul.sql` once in
+   the Supabase SQL Editor — it adds volumes, keyword join tables,
+   extra metadata columns, story-organization tables and the public
+   `covers` storage bucket. Idempotent; existing records untouched.
+   The catalog is hierarchical — Publisher → Main Title → Publication
+   Run → Volume → Issue — with admin managers for every level,
+   smart auto-generated keywords, hierarchy-aware search
+   (`secret wars #3` finds the issue), a content tree, and CSV bulk
+   import. See `docs/catalog-architecture.md`.
+5. Streaming needs no extra backend on Vercel: the repo ships an
    `/api/drive` serverless function that proxies Drive downloads
    server-side (share files as “Anyone with the link”). Large files
    download as parallel byte-range chunks with a stall watchdog, the
@@ -161,5 +172,6 @@ src/components/             Shell, Marquee, Reveal, Reader & chrome
 src/pages/                  Home, Library, TitleDetail, Login, Register,
                             Onboarding, Dashboard, Admin, readers
 sql/zorva-setup.sql         one-file Supabase setup (run this)
+sql/migration-catalog-overhaul.sql  catalog overhaul migration (run after setup)
 sql/schema.sql              reference schema (kept in sync)
 ```
