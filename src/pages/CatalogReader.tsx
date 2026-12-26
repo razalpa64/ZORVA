@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { ArrowLeft, FileWarning } from "lucide-react";
+import { ArrowLeft, FileWarning, RotateCcw } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import {
   Catalog,
@@ -9,7 +9,7 @@ import {
   addHistory,
   trackActivity,
 } from "../lib/data";
-import { fetchDriveFile } from "../lib/drive";
+import { fetchDriveFile, evictDriveCache } from "../lib/drive";
 import { detectComicKind, openComic } from "../lib/loader";
 import { PageCache } from "../lib/pageCache";
 import { ComicDocument } from "../lib/comicSource";
@@ -32,6 +32,7 @@ export default function CatalogReader() {
   const [error, setError] = useState<string | null>(null);
   const [phase, setPhase] = useState("Retrieving from Google Drive");
   const [progress, setProgress] = useState<{ loaded: number; total?: number } | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     (async () => {
@@ -52,20 +53,33 @@ export default function CatalogReader() {
       }
       try {
         let lastShown = 0;
-        const blob = await fetchDriveFile(
-          issue.fileAsset?.externalFileId || "",
-          issue.fileAsset?.originalFilename || "comic",
-          (loaded, total) => {
-            // Throttle re-renders: only repaint roughly once per MB.
-            if (loaded - lastShown >= 1024 * 1024 || loaded === total) {
-              lastShown = loaded;
-              setProgress({ loaded, total });
-            }
+        const rawId = issue.fileAsset?.externalFileId || "";
+        const rawName = issue.fileAsset?.originalFilename || "comic";
+        const onP = (loaded: number, total?: number) => {
+          // Throttle re-renders: only repaint roughly once per MB.
+          if (loaded - lastShown >= 1024 * 1024 || loaded === total) {
+            lastShown = loaded;
+            setProgress({ loaded, total });
           }
-        );
-        setPhase("Opening the comic…");
-        const kind = await detectComicKind(blob);
-        const opened = await openComic(blob, kind);
+        };
+        const fetchAndOpen = async () => {
+          const blob = await fetchDriveFile(rawId, rawName, onP);
+          setPhase("Opening the comic…");
+          const kind = await detectComicKind(blob);
+          return openComic(blob, kind);
+        };
+        let opened: ComicDocument;
+        try {
+          opened = await fetchAndOpen();
+        } catch {
+          // The downloaded bytes were corrupt (e.g. a truncated copy
+          // cached by an older build): evict the device cache and
+          // fetch a fresh copy exactly once before giving up.
+          await evictDriveCache(rawId);
+          setPhase("Retrieving from Google Drive");
+          setProgress(null);
+          opened = await fetchAndOpen();
+        }
         setDoc(opened);
         setCache(new PageCache(opened, opened.pageCount));
         if (user) {
@@ -82,7 +96,7 @@ export default function CatalogReader() {
       setLoading(false);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [issueId]);
+  }, [issueId, attempt]);
 
   // cleanup
   useEffect(() => {
@@ -114,6 +128,20 @@ export default function CatalogReader() {
       <div className="page-loading">
         <FileWarning size={34} />
         <p>{error || "Could not open this issue."}</p>
+        <button
+          className="back-link"
+          onClick={() => {
+            setError(null);
+            setDoc(null);
+            setCache(null);
+            setProgress(null);
+            setPhase("Retrieving from Google Drive");
+            setLoading(true);
+            setAttempt((a) => a + 1);
+          }}
+        >
+          <RotateCcw size={15} /> Try again
+        </button>
         <button className="back-link" onClick={() => navigate(-1)}>
           <ArrowLeft size={15} /> Back
         </button>

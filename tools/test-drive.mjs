@@ -16,7 +16,7 @@ await build({
   define: { "import.meta.env": "{}" },
 });
 const drive = await import("./_drivetest/drive.mjs");
-const { planChunks, normalizeDriveRef, fetchDriveFile, DRIVE_CHUNK_SIZE } = drive;
+const { planChunks, normalizeDriveRef, fetchDriveFile, DRIVE_CHUNK_SIZE, sniffComicKind } = drive;
 
 const handlerMod = await import("../api/drive.js");
 const handler = handlerMod.default;
@@ -73,6 +73,13 @@ ok("normalize empty", normalizeDriveRef("   ") === null);
 ok("parseRange bounded", JSON.stringify(parseRange("bytes=100-199")) === JSON.stringify({ start: 100, end: 199 }));
 ok("parseRange open", JSON.stringify(parseRange("bytes=100-")) === JSON.stringify({ start: 100, end: null }));
 ok("parseRange junk", parseRange("items=0-10") === null && parseRange(undefined) === null && parseRange("bytes=9-2") === null);
+
+/* ------------------------------------------------ sniffComicKind */
+ok("sniff zip", sniffComicKind(new Uint8Array([0x50, 0x4b, 3, 4, 0, 0])) === "zip");
+ok("sniff rar", sniffComicKind(new Uint8Array([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07])) === "rar");
+ok("sniff pdf", sniffComicKind(new Uint8Array([0x25, 0x50, 0x44, 0x46])) === "pdf");
+ok("sniff html rejected", sniffComicKind(new Uint8Array([0x3c, 0x68, 0x74, 0x6d])) === null);
+ok("sniff empty rejected", sniffComicKind(new Uint8Array([])) === null);
 
 /* ------------------------------------------------ handler tests */
 class MockRes extends Writable {
@@ -197,6 +204,8 @@ globalThis.fetch = upstream("honor");
   const TOTAL = 25 * 1024 * 1024 + 777;
   const BIG = new Uint8Array(TOTAL);
   for (let i = 0; i < TOTAL; i++) BIG[i] = (i * 7) % 251;
+  // Real comic magic: downloads are validated before caching now.
+  BIG[0] = 0x50; BIG[1] = 0x4b; BIG[2] = 3; BIG[3] = 4;
   let fetchCalls = 0;
   globalThis.fetch = async (url, init) => {
     fetchCalls++;
@@ -229,11 +238,105 @@ globalThis.fetch = upstream("honor");
   const buf = new Uint8Array(await blob.arrayBuffer());
   let bytesOk = buf.length === TOTAL;
   // Spot-check chunk boundaries + ends (full compare would be slow-ish but fine to sample densely)
-  const probes = [0, 1, DRIVE_CHUNK_SIZE - 1, DRIVE_CHUNK_SIZE, DRIVE_CHUNK_SIZE * 2 + 5, TOTAL - 2, TOTAL - 1];
+  const probes = [4, 5, DRIVE_CHUNK_SIZE - 1, DRIVE_CHUNK_SIZE, DRIVE_CHUNK_SIZE * 2 + 5, TOTAL - 2, TOTAL - 1];
   for (const p of probes) bytesOk = bytesOk && buf[p] === (p * 7) % 251;
   ok("client chunked boundary bytes", bytesOk);
   ok("client chunked requests", fetchCalls === 1 + planChunks(TOTAL).length, `calls=${fetchCalls}`);
   ok("client chunked progress complete", lastLoaded === TOTAL && lastTotal === TOTAL && progressCalls >= 2);
+}
+
+/* ------------------------------------------------ direct-first download paths */
+function comicBytes(n) {
+  const b = new Uint8Array(n);
+  for (let i = 0; i < n; i++) b[i] = (i * 7) % 251;
+  b[0] = 0x50; b[1] = 0x4b; b[2] = 3; b[3] = 4; // PK zip magic
+  return b;
+}
+async function blobMatches(blob, src, probes) {
+  if (blob.size !== src.length) return false;
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  return probes.every((idx) => buf[idx] === src[idx]);
+}
+const IDX = "directtestid1234567890abcde";
+
+// Direct: Google ignores Range (200 full body) -> streamed whole, validated.
+{
+  const TOTAL = 3 * 1024 * 1024 + 321;
+  const DATA = comicBytes(TOTAL);
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("meta=1"))
+      return new Response(JSON.stringify({ size: TOTAL, rangeSupported: false }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    return new Response(DATA, {
+      status: 200,
+      headers: { "content-type": "application/octet-stream", "content-length": String(TOTAL) },
+    });
+  };
+  const blob = await fetchDriveFile(IDX, "stream.cbr");
+  ok("direct 200-stream size+bytes", await blobMatches(blob, DATA, [4, 1000, TOTAL - 1]));
+}
+
+// Direct: HTML interstitial -> falls back to chunked /api/drive.
+{
+  const TOTAL = 9 * 1024 * 1024 + 7;
+  const DATA = comicBytes(TOTAL);
+  let apiHits = 0;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes("meta=1"))
+      return new Response(JSON.stringify({ size: TOTAL, rangeSupported: true }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    if (u.includes("drive.usercontent.google.com"))
+      return new Response("<html>confirm download</html>", {
+        status: 200, headers: { "content-type": "text/html" },
+      });
+    apiHits++;
+    const m = String(init?.headers?.Range || "").match(/bytes=(\d+)-(\d+)/);
+    const s0 = Number(m[1]), e0 = Number(m[2]);
+    return new Response(DATA.subarray(s0, e0 + 1), {
+      status: 206,
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-range": `bytes ${s0}-${e0}/${TOTAL}`,
+        "content-length": String(e0 - s0 + 1),
+      },
+    });
+  };
+  const blob = await fetchDriveFile(IDX, "fallback.cbr");
+  ok("direct HTML -> proxy chunked bytes", apiHits > 0 && (await blobMatches(blob, DATA, [4, DRIVE_CHUNK_SIZE + 9, TOTAL - 1])));
+}
+
+// Direct: truncated stream (declared length > delivered) is rejected,
+// never cached/returned — the proxy chunked path rescues the download.
+{
+  const TOTAL = 9 * 1024 * 1024 + 7;
+  const DATA = comicBytes(TOTAL);
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes("meta=1"))
+      return new Response(JSON.stringify({ size: TOTAL, rangeSupported: true }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    if (u.includes("drive.usercontent.google.com"))
+      return new Response(DATA.subarray(0, TOTAL - 5000), {
+        status: 200,
+        headers: { "content-type": "application/octet-stream", "content-length": String(TOTAL) },
+      });
+    const m = String(init?.headers?.Range || "").match(/bytes=(\d+)-(\d+)/);
+    const s0 = Number(m[1]), e0 = Number(m[2]);
+    return new Response(DATA.subarray(s0, e0 + 1), {
+      status: 206,
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-range": `bytes ${s0}-${e0}/${TOTAL}`,
+        "content-length": String(e0 - s0 + 1),
+      },
+    });
+  };
+  const blob = await fetchDriveFile(IDX, "truncated.cbr");
+  ok("truncated direct rejected, proxy rescued", await blobMatches(blob, DATA, [4, TOTAL - 1]));
 }
 
 globalThis.fetch = realFetch;

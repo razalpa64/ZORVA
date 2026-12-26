@@ -111,7 +111,8 @@ Analytics). Every section is functional; nothing decorative.
   per-row errors (duplicates, bad dates/Drive refs), imports only
   valid rows and reports the rest. Bulk publish/unpublish/archive in
   the Issues tab via checkboxes.
-- **Google Drive**: unchanged pipeline; the create-&-link flow gained
+- **Google Drive**: browser-direct validated downloads with the
+  `/api/drive` proxy as fallback (see README); the create-&-link flow gained
   Publisher and Volume fields plus automatic keywords.
 - Saves write an `audit_logs` row (best-effort) with record counts.
 
