@@ -88,28 +88,36 @@ async function decodeToCanvas(
   }
 }
 
-async function makeDocument(ordered: Uint8Array[]): Promise<ComicDocument> {
-  // Pre-decode is intentionally avoided: we decode lazily so a large archive
-  // opens quickly and memory stays bounded.
+/**
+ * Lazy document: bytes for a page are fetched only when that page is
+ * actually read. Opening a 500 MB archive is instant; nothing
+ * decompresses until the reader asks for it (spread ± neighbours).
+ */
+async function makeDocument(
+  pageCount: number,
+  getBytes: (index: number) => Promise<Uint8Array>
+): Promise<ComicDocument> {
   const cache = new Map<number, Promise<DecodedPage>>();
   const getPage = (index: number): Promise<DecodedPage> => {
     const cached = cache.get(index);
     if (cached) return cached;
-    const task = decodeToCanvas(ordered[index])
-      .then((d) => ({
+    const task = (async () => {
+      const bytes = await getBytes(index);
+      const d = await decodeToCanvas(bytes);
+      return {
         canvas: d.canvas,
         width: d.width,
         height: d.height,
-      }))
-      .catch((err) => {
-        cache.delete(index); // allow a later retry instead of caching failure
-        throw err;
-      });
+      };
+    })().catch((err) => {
+      cache.delete(index); // allow a later retry instead of caching failure
+      throw err;
+    });
     cache.set(index, task);
     return task;
   };
   return {
-    pageCount: ordered.length,
+    pageCount,
     getPage,
     dispose() {
       cache.clear();
@@ -117,38 +125,79 @@ async function makeDocument(ordered: Uint8Array[]): Promise<ComicDocument> {
   };
 }
 
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
 export async function openCbz(blob: Blob): Promise<ComicDocument> {
+  // JSZip.loadAsync reads the central directory; each entry's bytes are
+  // decompressed only when its page is opened (e.async per page).
   const zip = await JSZip.loadAsync(blob);
   const entries = Object.values(zip.files)
     .filter((f) => !f.dir && isImage(f.name))
     .sort((a, b) => naturalCompare(a.name, b.name));
   if (!entries.length) throw new Error("No images found in archive.");
-  const ordered: Uint8Array[] = [];
-  for (const e of entries) {
-    ordered.push(await e.async("uint8array"));
-  }
-  return makeDocument(ordered);
+  return makeDocument(entries.length, (i) => entries[i].async("uint8array"));
 }
 
 export async function openCbr(blob: Blob): Promise<ComicDocument> {
   const buf = await blob.arrayBuffer();
   const wasmBinary = await (await fetch(wasmUrl)).arrayBuffer();
   const extractor = await createExtractorFromData({ data: buf, wasmBinary });
-  const { files } = extractor.extract();
-  const collected: { name: string; data: Uint8Array }[] = [];
-  // The generator MUST be fully consumed or the C++ archive handle leaks.
-  for (const f of files) {
-    if (
-      !f.fileHeader.flags.directory &&
-      isImage(f.fileHeader.name) &&
-      f.extraction
-    ) {
-      collected.push({ name: f.fileHeader.name, data: f.extraction });
+
+  // Header scan ONLY (lazy generator): no decompression happens here,
+  // so even a huge RAR "opens" instantly. Image entries are collected
+  // with an occurrence index (duplicate names keep archive order).
+  const targets: { name: string; occ: number }[] = [];
+  {
+    const { fileHeaders } = extractor.getFileList();
+    const counts = new Map<string, number>();
+    let n = 0;
+    for (const fh of fileHeaders) {
+      if (!fh.flags.directory && isImage(fh.name)) {
+        const occ = counts.get(fh.name) ?? 0;
+        counts.set(fh.name, occ + 1);
+        targets.push({ name: fh.name, occ });
+      }
+      // Yield periodically so a many-page archive can't freeze the tab
+      // during the header scan.
+      if (++n % 32 === 0) await tick();
     }
+    targets.sort((a, b) => naturalCompare(a.name, b.name) || a.occ - b.occ);
   }
-  collected.sort((a, b) => naturalCompare(a.name, b.name));
-  if (!collected.length) throw new Error("No images found in RAR archive.");
-  return makeDocument(collected.map((c) => c.data));
+  if (!targets.length) throw new Error("No images found in RAR archive.");
+
+  // One WASM extractor instance: serialize extractions (concurrent
+  // iterations on a single unrar instance are not safe), while image
+  // decoding downstream stays parallel. Each call extracts exactly
+  // one page (filtered by name + occurrence); unrar skips the rest
+  // by seeking, without decompressing them.
+  let queue: Promise<unknown> = Promise.resolve();
+  const serialized = <T,>(fn: () => Promise<T> | T): Promise<T> => {
+    const run = () => fn();
+    const p = queue.then(run, run);
+    queue = p.then(
+      () => undefined,
+      () => undefined
+    );
+    return p;
+  };
+
+  const getBytes = (index: number) =>
+    serialized(async () => {
+      const target = targets[index];
+      let seen = 0;
+      const { files } = extractor.extract({
+        files: (fh) => {
+          if (fh.name !== target.name) return false;
+          return seen++ === target.occ;
+        },
+      });
+      for (const f of files) {
+        if (f.extraction) return f.extraction;
+      }
+      throw new Error(`Couldn't extract page ${index + 1} from the RAR archive.`);
+    });
+
+  return makeDocument(targets.length, getBytes);
 }
 
 /** Open a folder of loose image files (drag-and-drop a directory). */
@@ -157,9 +206,7 @@ export async function openImageList(files: File[]): Promise<ComicDocument> {
     .filter((f) => isImage(f.name))
     .sort((a, b) => naturalCompare(a.name, b.name));
   if (!images.length) throw new Error("No images found.");
-  const ordered: Uint8Array[] = [];
-  for (const f of images) {
-    ordered.push(new Uint8Array(await f.arrayBuffer()));
-  }
-  return makeDocument(ordered);
+  return makeDocument(images.length, async (i) =>
+    new Uint8Array(await images[i].arrayBuffer())
+  );
 }

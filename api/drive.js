@@ -160,16 +160,31 @@ export default async function handler(req, res) {
           });
         }
         const j = await r.json();
+        // Probe range support cheaply: the Drive API honors ranges, but
+        // verify rather than assume (the client only parallelizes when
+        // range gets a true 206).
+        let rangeSupported = true;
+        try {
+          const probe = await fetchUpstream(id, "bytes=0-0");
+          rangeSupported = probe.status === 206;
+          try { await probe.body?.cancel(); } catch {}
+        } catch { /* keep optimistic default for the API path */ }
         return sendJson(res, 200, {
           name: j.name,
           size: j.size ? Number(j.size) : undefined,
           mimeType: j.mimeType,
+          rangeSupported,
         });
       }
-      // No key: derive metadata from the download response headers and
-      // abort the body — no full download needed.
-      const up = await fetchUpstream(id);
-      if (!up.ok) {
+      // No key: probe with a 1-byte range request. The response tells us
+      // the total size AND whether Google honors Range on this endpoint:
+      //   206 + Content-Range .../TOTAL  -> honored (parallel chunks OK)
+      //   200 + Content-Length = TOTAL  -> ignored (chunking would make
+      //     the proxy re-download the whole file per chunk — the client
+      //     must single-stream instead)
+      // Either way the body is cancelled immediately: no full download.
+      const up = await fetchUpstream(id, "bytes=0-0");
+      if (!up.ok && up.status !== 206) {
         return sendJson(res, 502, {
           error: `Drive lookup failed (HTTP ${up.status}).`,
         });
@@ -184,7 +199,16 @@ export default async function handler(req, res) {
             "Drive returned a web page (confirmation interstitial or restricted file).",
         });
       }
-      const len = up.headers.get("content-length");
+      let size;
+      let rangeSupported = false;
+      if (up.status === 206) {
+        rangeSupported = true;
+        const m = (up.headers.get("content-range") || "").match(/\/(\d+)$/);
+        size = m ? Number(m[1]) : undefined;
+      } else {
+        const len = up.headers.get("content-length");
+        size = len ? Number(len) : undefined;
+      }
       const name = filenameFromDisposition(
         up.headers.get("content-disposition")
       );
@@ -193,8 +217,9 @@ export default async function handler(req, res) {
       } catch {}
       return sendJson(res, 200, {
         name,
-        size: len ? Number(len) : undefined,
+        size,
         mimeType: ct || undefined,
+        rangeSupported,
       });
     }
 

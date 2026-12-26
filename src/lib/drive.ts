@@ -26,7 +26,7 @@ const DRIVE_PROXY = import.meta.env.VITE_DRIVE_PROXY as string | undefined;
 
 /** Parallel range-download tuning for the same-origin proxy. */
 export const DRIVE_CHUNK_SIZE = 8 * 1024 * 1024;
-export const DRIVE_CHUNK_CONCURRENCY = 4;
+export const DRIVE_CHUNK_CONCURRENCY = 6;
 /** At/above this total size the chunked path is used. */
 const CHUNKED_MIN_SIZE = DRIVE_CHUNK_SIZE;
 /** Abort an attempt when no bytes arrive within this window. */
@@ -240,7 +240,9 @@ async function downloadChunked(
   totalSize: number,
   onProgress?: DriveDownloadProgress
 ): Promise<Blob> {
-  const chunks = planChunks(totalSize);
+  // Bigger files get bigger chunks: fewer round-trips, same parallelism.
+  const chunkSize = totalSize > 128 * 1024 * 1024 ? 16 * 1024 * 1024 : DRIVE_CHUNK_SIZE;
+  const chunks = planChunks(totalSize, chunkSize);
   const slots = new Array<Blob>(chunks.length);
   let next = 0;
   let loaded = 0;
@@ -317,7 +319,12 @@ export async function fetchDriveFile(
   const meta = await fetchDriveMeta(id).catch(() => null);
   const totalSize = meta?.size;
 
-  if (totalSize && totalSize >= CHUNKED_MIN_SIZE) {
+  // Only parallelize when the upstream is KNOWN to honor Range (meta
+  // probe). If Google ignores Range, each chunk would force the proxy
+  // to re-download the whole file server-side to slice it — quadratic
+  // blowup. Unknown (older proxy) still attempts chunked, since our
+  // own /api/drive always answers a correct 206 one way or another.
+  if (totalSize && totalSize >= CHUNKED_MIN_SIZE && meta?.rangeSupported !== false) {
     try {
       const blob = await downloadChunked("/api/drive", id, totalSize, onProgress);
       void cacheSet(id, blob);
@@ -399,6 +406,8 @@ export interface DriveMeta {
   name?: string;
   size?: number;
   mimeType?: string;
+  /** True when the proxy's upstream honors HTTP Range (206). */
+  rangeSupported?: boolean;
 }
 
 function parseMetaJson(j: Record<string, unknown>): DriveMeta | null {
@@ -421,11 +430,14 @@ function parseMetaJson(j: Record<string, unknown>): DriveMeta | null {
       : typeof j.mime_type === "string"
         ? j.mime_type
         : undefined;
+  const rangeSupported =
+    typeof j.rangeSupported === "boolean" ? j.rangeSupported : undefined;
   if (!name && !size && !mimeType) return null;
   return {
     name,
     size: size !== undefined && Number.isFinite(size) ? size : undefined,
     mimeType,
+    rangeSupported,
   };
 }
 
