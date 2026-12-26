@@ -53,6 +53,57 @@ export function clearSession() {
   localStorage.removeItem(SESSION_KEY);
 }
 
+
+/** Map raw Supabase Auth errors to safe, actionable messages.
+ *  Enumeration-sensitive cases stay generic; operational cases (email
+ *  rate limits, password policy, missing schema, network) are specific
+ *  so a misconfigured deployment is diagnosable from the UI. */
+function friendlyAuthError(
+  error: { message?: string; code?: string; status?: number } | null,
+  context: "signup" | "login"
+): string {
+  if (import.meta.env.DEV) console.error("[zorva auth]", error);
+  const msg = (error?.message || "").toLowerCase();
+  const code = (error?.code || "").toLowerCase();
+
+  if (
+    msg.includes("schema cache") ||
+    msg.includes("could not find the function") ||
+    code === "pgrst202" ||
+    code === "42883"
+  ) {
+    return "Database setup is incomplete: run sql/zorva-setup.sql in the Supabase SQL Editor, then try again.";
+  }
+  if (msg.includes("rate limit") && msg.includes("email")) {
+    return "Too many confirmation emails were just sent. Wait about an hour, or (for quick setup) turn off “Confirm email” under Supabase → Authentication → Providers → Email.";
+  }
+  if (msg.includes("confirmation email") || msg.includes("sending confirmation") || msg.includes("error sending")) {
+    return "Your account may have been created but the confirmation email failed to send. In Supabase → Authentication → Providers → Email, either configure SMTP or turn off “Confirm email” during setup, then try again.";
+  }
+  if (msg.includes("password")) {
+    // Password-policy rejections (length, leaked-password check, etc.)
+    // are safe to echo: they describe the attempted password itself.
+    return error?.message || "That password was rejected. Choose a longer one with a number and a symbol.";
+  }
+  if (msg.includes("already") && (msg.includes("registered") || msg.includes("exists"))) {
+    return context === "signup"
+      ? "Could not create the account. If you already have one, sign in instead."
+      : "Invalid username or password.";
+  }
+  if (msg.includes("captcha")) {
+    return "Bot check failed. Refresh the page and try again.";
+  }
+  if (msg.includes("invalid email") || msg.includes("email address") && msg.includes("invalid")) {
+    return "That email address doesn't look valid.";
+  }
+  if (msg.includes("fetch") || msg.includes("network")) {
+    return "Couldn't reach the server. Check your connection and that VITE_SUPABASE_URL is correct, then try again.";
+  }
+  return context === "signup"
+    ? "Could not create the account. Try again in a moment."
+    : "Invalid username or password.";
+}
+
 /* ------------------------------------------------------------------ */
 /* Registration. Email-verified in production; the local store simulates */
 /* a verified account so the flow is testable end-to-end.              */
@@ -81,9 +132,11 @@ export async function register({
       password,
       options: {
         data: { username, display_name: username },
+        emailRedirectTo: `${window.location.origin}/login`,
       },
     });
-    if (error || !authData.user) return { ok: false, genericError: true };
+    if (error || !authData.user)
+      return { ok: false, genericError: true, error: friendlyAuthError(error, "signup") };
     // Profile + default role are created by a database trigger on
     // auth.users insert (see sql/zorva-setup.sql), using the username we
     // pass through auth metadata.
@@ -146,7 +199,14 @@ export async function signInWithUsername({
       "resolve_username_auth",
       { p_username: username }
     );
-    if (error || !resolved || !resolved.length) {
+    if (error) {
+      // Missing function/schema = setup problem, safe & vital to surface.
+      const em = friendlyAuthError(error, "login");
+      if (em !== "Invalid username or password.")
+        return { ok: false, genericError: true, error: em };
+      return { ok: false, genericError: true, error: "Invalid credentials" };
+    }
+    if (!resolved || !resolved.length) {
       // Generic — do not reveal whether the username exists.
       return { ok: false, genericError: true, error: "Invalid credentials" };
     }
@@ -154,7 +214,12 @@ export async function signInWithUsername({
     const { data: authData, error: authErr } =
       await supabase.auth.signInWithPassword({ email, password });
     if (authErr || !authData.user) {
-      return { ok: false, genericError: true, error: "Invalid credentials" };
+      const em = friendlyAuthError(authErr, "login");
+      return {
+        ok: false,
+        genericError: true,
+        error: em === "Invalid username or password." ? "Invalid credentials" : em,
+      };
     }
     const user = await resolveSupabaseUser(authData.user.id);
     if (!user) return { ok: false, genericError: true };

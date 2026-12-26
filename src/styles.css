@@ -654,11 +654,10 @@ button.hero-tile { padding: 0; font: inherit; text-align: left; }
 
 .auth-panel {
   background: var(--paper);
-  display: flex; align-items: center; justify-content: center;
-  padding: 44px 36px;
+  display: flex;
   overflow-y: auto;
 }
-.auth-form-wrap { width: min(430px, 100%); animation: fade-rise 0.6s var(--ease-out) both; }
+.auth-form-wrap { width: min(430px, 100%); margin: auto; padding: 24px 0; animation: fade-rise 0.6s var(--ease-out) both; }
 .auth-head { margin-bottom: 30px; }
 .auth-head h1 {
   font-family: var(--font-display); font-weight: 900; text-transform: uppercase;

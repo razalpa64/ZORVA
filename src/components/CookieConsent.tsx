@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Cookie } from "lucide-react";
+import { useLocation } from "react-router-dom";
 import { readCookie, writeCookie, eraseCookie } from "../lib/data";
 
 const CONSENT_KEY = "zorva:consent";
@@ -24,6 +25,11 @@ const DEFAULT_CONSENT: Consent = {
  * these choices from their dashboard preferences.
  */
 export default function CookieConsent() {
+  const { pathname } = useLocation();
+  const onAuthRoute =
+    pathname.startsWith("/login") ||
+    pathname.startsWith("/register") ||
+    pathname.startsWith("/onboarding");
   const [consent, setConsent] = useState<Consent | null>(null);
   const [open, setOpen] = useState(false);
 
@@ -60,6 +66,9 @@ export default function CookieConsent() {
   if (!consent) return null;
 
   if (!open) {
+    // Keep the reopen pill off auth forms (it overlapped the submit button);
+    // preferences can be revisited from anywhere else in the app.
+    if (onAuthRoute) return null;
     return (
       <button className="cookie-reopen" onClick={() => setOpen(true)} aria-label="Cookie preferences">
         <Cookie size={16} />
