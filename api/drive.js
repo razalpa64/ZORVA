@@ -22,6 +22,9 @@
 //   (alt=media), which handles large files without interstitials.
 //   Without it, the public download link of a file shared as
 //   "Anyone with the link" is used.
+//   Folder listing follows the same split: with a key it uses the
+//   official Drive API; without one it falls back to Google's public
+//   embeddedfolderview page for link-shared folders (limited metadata).
 //
 // ESM (.js) because this package is `"type": "module"` — the canonical
 // Vercel function format.
@@ -200,6 +203,174 @@ async function listDriveFolder(key, rootFolderId, recursive) {
   return out;
 }
 
+function decodeHtmlEntities(text) {
+  const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+  return String(text || "").replace(
+    /&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g,
+    (match, entity) => {
+      if (entity[0] === "#") {
+        const code =
+          entity[1] === "x" || entity[1] === "X"
+            ? parseInt(entity.slice(2), 16)
+            : parseInt(entity.slice(1), 10);
+        return Number.isFinite(code)
+          ? String.fromCodePoint(code)
+          : match;
+      }
+      return named[entity.toLowerCase()] ?? match;
+    }
+  );
+}
+
+function htmlText(html) {
+  return decodeHtmlEntities(String(html || "").replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseHumanSize(text) {
+  const m = String(text || "").match(/([\d.,]+)\s*(B|KB|MB|GB|TB)\b/i);
+  if (!m) return undefined;
+  let raw = m[1];
+  // European decimal comma ("1,5 MB") vs thousands separator ("1,234 KB").
+  if (/^\d+,\d{1,2}$/.test(raw)) raw = raw.replace(",", ".");
+  else raw = raw.replace(/,/g, "");
+  const value = parseFloat(raw);
+  if (!Number.isFinite(value) || value < 0) return undefined;
+  const mult = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4 }[
+    m[2].toLowerCase()
+  ];
+  return Math.round(value * mult);
+}
+
+function mimeFromEntryIcon(segment) {
+  const m =
+    segment.match(
+      /drive-thirdparty\.googleusercontent\.com\/[^/"'\s]*\/type\/([^?"'\s]+)/i
+    ) || segment.match(/\/type\/([^?"'\s]+)/i);
+  if (!m) return undefined;
+  try {
+    const mime = decodeURIComponent(m[1]);
+    return /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i.test(mime)
+      ? mime
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Parse Google's public embedded folder view. This is the keyless path
+ * used for folders shared as "Anyone with the link": each entry carries
+ * its file/folder id, the name in .flip-entry-title, and (usually) the
+ * real MIME type in the icon URL. Sizes are occasionally shown as human
+ * text; checksums and precise modified times are not available here.
+ */
+function parseEmbeddedFolderHtml(html) {
+  const entries = [];
+  const entryRe = /\bid="entry-([0-9A-Za-z_-]{10,64})"/g;
+  const hits = [...String(html || "").matchAll(entryRe)];
+  for (let i = 0; i < hits.length; i++) {
+    const start = hits[i].index;
+    const end = i + 1 < hits.length ? hits[i + 1].index : html.length;
+    const segment = html.slice(start, end);
+    const hrefRaw = segment.match(/href="([^"]+)"/i)?.[1] || "";
+    const href = decodeHtmlEntities(hrefRaw).replace(/&amp;/g, "&");
+    const name = htmlText(
+      segment.match(/class="flip-entry-title"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ||
+        ""
+    );
+    if (!name) continue;
+    const subtitle = htmlText(
+      segment.match(/class="flip-entry-subtitle"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ||
+        ""
+    );
+    const folderId = href.match(/\/drive\/folders\/([0-9A-Za-z_-]{10,64})/)?.[1];
+    const fileId = href.match(/\/file\/d\/([0-9A-Za-z_-]{10,64})/)?.[1];
+    const mimeType = mimeFromEntryIcon(segment);
+    const isFolder =
+      Boolean(folderId) ||
+      mimeType === "application/vnd.google-apps.folder";
+    const id = folderId || fileId || hits[i][1];
+    if (!ID_RE.test(id)) continue;
+    entries.push({
+      id,
+      name,
+      isFolder,
+      mimeType: isFolder
+        ? "application/vnd.google-apps.folder"
+        : mimeType,
+      size: parseHumanSize(subtitle),
+    });
+  }
+  return entries;
+}
+
+async function fetchEmbeddedFolderPage(folderId, resourceKey) {
+  const rk =
+    resourceKey && /^[0-9A-Za-z_-]{8,128}$/.test(resourceKey)
+      ? `&resourcekey=${encodeURIComponent(resourceKey)}`
+      : "";
+  const url = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(
+    folderId
+  )}${rk}`;
+  const r = await fetch(url, {
+    headers: {
+      accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+      "user-agent": "Mozilla/5.0 (compatible; ZORVA folder scanner)",
+    },
+  });
+  const html = await r.text().catch(() => "");
+  if (!r.ok) throw new Error(`public folder view HTTP ${r.status}`);
+  const entries = parseEmbeddedFolderHtml(html);
+  if (!entries.length) {
+    throw new Error("public folder view returned no readable entries");
+  }
+  return entries;
+}
+
+/**
+ * Keyless folder listing via the public embedded view. Bounded like the
+ * API path (200-folder queue cap, 10k files). An inaccessible subfolder
+ * is skipped in recursive mode; the root folder failing is fatal.
+ */
+async function listPublicDriveFolder(rootFolderId, recursive, rootResourceKey) {
+  const out = [];
+  const queue = [rootFolderId];
+  const seenFolders = new Set();
+  let qi = 0;
+  while (qi < queue.length && out.length < 10000) {
+    const fid = queue[qi++];
+    if (seenFolders.has(fid)) continue;
+    seenFolders.add(fid);
+    let entries;
+    try {
+      entries = await fetchEmbeddedFolderPage(
+        fid,
+        fid === rootFolderId ? rootResourceKey : undefined
+      );
+    } catch (e) {
+      if (fid === rootFolderId) throw e;
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isFolder) {
+        if (recursive && queue.length < 200 && !seenFolders.has(entry.id)) {
+          queue.push(entry.id);
+        }
+      } else {
+        out.push({
+          id: entry.id,
+          name: entry.name,
+          mimeType: entry.mimeType || undefined,
+          size: entry.size,
+        });
+      }
+    }
+  }
+  return out;
+}
+
 export default async function handler(req, res) {
   try {
     const url = new URL(req.url || "/", "http://localhost");
@@ -211,22 +382,28 @@ export default async function handler(req, res) {
         return sendJson(res, 400, { error: "Missing or invalid Drive folder id." });
       }
       const key = apiKey();
-      if (!key) {
-        return sendJson(res, 501, {
-          error:
-            "Folder scanning needs a server-side DRIVE_API_KEY (Google Drive API key with Drive API access) in the Vercel environment. Folder listings can't be fetched from the browser without exposing credentials. Set the key, redeploy, and scan again — single-file links keep working without it.",
-        });
-      }
+      const recursive = url.searchParams.get("recursive") === "1";
+      const resourceKey = url.searchParams.get("resourcekey") || undefined;
       try {
-        const files = await listDriveFolder(
-          key,
-          String(folderId),
-          url.searchParams.get("recursive") === "1"
-        );
-        return sendJson(res, 200, { files });
+        // Preferred: official Drive API (full pagination + metadata).
+        // Fallback: public embedded folder view for link-shared folders
+        // when no server key is configured.
+        const files = key
+          ? await listDriveFolder(key, String(folderId), recursive)
+          : await listPublicDriveFolder(
+              String(folderId),
+              recursive,
+              resourceKey
+            );
+        return sendJson(res, 200, {
+          files,
+          source: key ? "drive-api" : "public-folder-view",
+        });
       } catch (e) {
         return sendJson(res, 502, {
-          error: `Folder scan failed (${e.message}). Check the folder is shared and the server API key can access Drive.`,
+          error: key
+            ? `Folder scan failed (${e.message}). Check the folder is shared and the server API key can access Drive.`
+            : `Public folder scan failed (${e.message}). Check the folder is shared as "Anyone with the link", or set DRIVE_API_KEY in Vercel for Drive API listing.`,
         });
       }
     }
