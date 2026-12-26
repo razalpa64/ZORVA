@@ -140,6 +140,9 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
     const animRef = useRef<AnimState | null>(null);
     const curlRef = useRef<CurlSheetState | null>(null);
     const curlAnimRef = useRef<CurlAnim | null>(null);
+    // Pointermove can fire far more often than the display refreshes;
+    // drags only mark dirty and the rAF loop renders once per frame.
+    const dragDirtyRef = useRef(false);
     const [ready, setReady] = useState(false);
     const [pageError, setPageError] = useState<string | null>(null);
     const dragRef = useRef<Drag>({
@@ -411,6 +414,10 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
     useEffect(() => {
       let raf = 0;
       const loop = (t: number) => {
+        if (dragDirtyRef.current) {
+          dragDirtyRef.current = false;
+          renderFrameRef.current();
+        }
         const ca = curlAnimRef.current;
         const cs = curlRef.current;
         if (ca && cs) {
@@ -609,7 +616,7 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
         d.turnStarted = false;
         d.progress = 0;
         d.smoothP = null;
-        renderFrameRef.current();
+        dragDirtyRef.current = true;
         return;
       }
 
@@ -644,7 +651,7 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
       } else if (curlRef.current) {
         curlRef.current.geom = geom;
       }
-      renderFrameRef.current();
+      dragDirtyRef.current = true;
     };
 
     /** Release velocity in fraction/sec, from recent drag samples. */

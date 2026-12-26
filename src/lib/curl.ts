@@ -195,6 +195,49 @@ export function creaseSegment(g: CurlGeom, rect: PageRect): [Pt, Pt] | null {
 }
 
 /**
+ * Bulk-transform a regular grid over the page rect into flat arrays:
+ * `posOut` receives (x, y) pairs row-major, `sdOut` the signed crease
+ * distance per vertex. Identical math to transformPoint/signedDist, but
+ * allocation-free for the renderer's hot loop.
+ */
+export function transformGrid(
+  g: CurlGeom,
+  rect: PageRect,
+  cols: number,
+  rows: number,
+  posOut: Float32Array,
+  sdOut: Float32Array
+): void {
+  const { mid, normal, comp, active } = g;
+  const nx = normal.x;
+  const ny = normal.y;
+  let p = 0;
+  let q = 0;
+  for (let j = 0; j <= rows; j++) {
+    const y = rect.y + (rect.h * j) / rows;
+    for (let i = 0; i <= cols; i++) {
+      const x = rect.x + (rect.w * i) / cols;
+      const s = (x - mid.x) * nx + (y - mid.y) * ny;
+      sdOut[q++] = s;
+      if (!active || s >= 0) {
+        posOut[p++] = x;
+        posOut[p++] = y;
+        continue;
+      }
+      const rx = x - 2 * s * nx;
+      const ry = y - 2 * s * ny;
+      const relX = rx - mid.x;
+      const relY = ry - mid.y;
+      const perp = relX * nx + relY * ny;
+      const parX = relX - perp * nx;
+      const parY = relY - perp * ny;
+      posOut[p++] = mid.x + parX + perp * nx * comp;
+      posOut[p++] = mid.y + parY + perp * ny * comp;
+    }
+  }
+}
+
+/**
  * Texture fraction (0..1 across the source image) for a sheet point.
  * `u` is measured from the spine (0) to the outer edge (1) on the resting
  * sheet. The reverse face mirrors horizontally so that, once landed, the

@@ -190,5 +190,25 @@ for (let x = -200; x <= 700; x += 37) {
 }
 ok("no NaN across drag sweep", nanFree);
 
+// transformGrid must agree with the scalar transformPoint/signedDist.
+{
+  const COLS = 8, ROWS = 10;
+  const pos = new Float32Array((COLS + 1) * (ROWS + 1) * 2);
+  const sd = new Float32Array((COLS + 1) * (ROWS + 1));
+  const gg = computeCurl(rectR, O, { x: 380, y: 300 });
+  curl.transformGrid(gg, rectR, COLS, ROWS, pos, sd);
+  let maxErr = 0;
+  for (let j = 0; j <= ROWS; j++) {
+    for (let i = 0; i <= COLS; i++) {
+      const v = { x: rectR.x + (rectR.w * i) / COLS, y: rectR.y + (rectR.h * j) / ROWS };
+      const q = transformPoint(gg, v);
+      const idx = (j * (COLS + 1) + i) * 2;
+      maxErr = Math.max(maxErr, Math.abs(pos[idx] - q.x), Math.abs(pos[idx + 1] - q.y));
+      maxErr = Math.max(maxErr, Math.abs(sd[j * (COLS + 1) + i] - signedDist(gg, v)));
+    }
+  }
+  ok("transformGrid agrees with transformPoint", maxErr < 0.01, `maxErr=${maxErr}`);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
