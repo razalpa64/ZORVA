@@ -2,31 +2,94 @@
  * Google Drive file retrieval.
  *
  * Comic binaries stay in Google Drive — Postgres stores only the file
- * reference. Fetch order (first success wins):
+ * reference. Retrieval order (first success wins):
  *
- * 1. `VITE_DRIVE_PROXY` backend, if configured: a server you control
- *    authorizes with a service account and streams the file. Works for
- *    private files of any size.
- * 2. Same-origin `/api/drive` Vercel function (shipped in this repo):
- *    proxies the download server-side, avoiding browser CORS failures
- *    against Google's download host. Present on Vercel deploys; 404s in
- *    plain Vite dev and is then skipped.
- * 3. Direct public download link fallback — works only for files
- *    shared as "Anyone with the link" and below Google's large-file
- *    confirmation interstitial; many browsers block it via CORS, which
- *    is why (2) exists. Interstitial HTML is detected and reported.
+ * 1. IndexedDB cache: a comic already downloaded on this device is
+ *    reused instantly on every reopen.
+ * 2. `VITE_DRIVE_PROXY` backend, if configured: streams the file.
+ * 3. Same-origin `/api/drive` Vercel function (shipped in this repo).
+ *    Large files download as parallel byte-range chunks (4 concurrent
+ *    8MB ranges) so no single request streams long enough to hit
+ *    serverless timeouts, and total transfer time drops roughly by
+ *    the concurrency factor. Falls back to one streamed download for
+ *    small files or when the total size is unknown.
+ * 4. Direct public download link — last resort (CORS often blocks it).
  *
- * Metadata (`fetchDriveMeta`) uses (1) or (2) when available.
- * ZORVA never substitutes placeholder/sample files for real content:
- * failures surface as specific, honest errors.
+ * Every transfer reports progress and has a stall watchdog: if no
+ * bytes arrive for 45s the attempt aborts and the next strategy (or a
+ * specific error) takes over — downloads never hang silently forever.
+ * Failures surface as specific, honest errors naming the broken stage.
+ * ZORVA never substitutes placeholder/sample files for real content.
  */
 
 const DRIVE_PROXY = import.meta.env.VITE_DRIVE_PROXY as string | undefined;
+
+/** Parallel range-download tuning for the same-origin proxy. */
+export const DRIVE_CHUNK_SIZE = 8 * 1024 * 1024;
+export const DRIVE_CHUNK_CONCURRENCY = 4;
+/** At/above this total size the chunked path is used. */
+const CHUNKED_MIN_SIZE = DRIVE_CHUNK_SIZE;
+/** Abort an attempt when no bytes arrive within this window. */
+const INACTIVITY_MS = 45_000;
+/** Header-response timeout for a single request. */
+const HEADER_TIMEOUT_MS = 30_000;
+
+export type DriveDownloadProgress = (loaded: number, total?: number) => void;
 
 /** True when an explicit Drive streaming/metadata proxy backend is configured. */
 export function isDriveProxyConfigured(): boolean {
   return Boolean(DRIVE_PROXY);
 }
+
+export interface ByteRange {
+  start: number;
+  /** inclusive */
+  end: number;
+}
+
+/** Split [0, size) into contiguous inclusive byte ranges of ≤ chunkSize. */
+export function planChunks(size: number, chunkSize = DRIVE_CHUNK_SIZE): ByteRange[] {
+  if (!Number.isFinite(size) || size <= 0 || chunkSize <= 0) return [];
+  const chunks: ByteRange[] = [];
+  for (let start = 0; start < size; start += chunkSize) {
+    chunks.push({ start, end: Math.min(size - 1, start + chunkSize - 1) });
+  }
+  return chunks;
+}
+
+/* ------------------------------------------------------------------ */
+/* IndexedDB blob cache (downloaded comics reopen instantly)           */
+/* ------------------------------------------------------------------ */
+
+function cacheKey(id: string): string {
+  return `drive:${id}`;
+}
+
+async function cacheGet(id: string): Promise<Blob | null> {
+  try {
+    if (typeof indexedDB === "undefined") return null;
+    const { get } = await import("idb-keyval");
+    const v = (await get(cacheKey(id))) as unknown;
+    if (v instanceof Blob && v.size > 0) return v;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function cacheSet(id: string, blob: Blob): Promise<void> {
+  try {
+    if (typeof indexedDB === "undefined") return;
+    const { set } = await import("idb-keyval");
+    await set(cacheKey(id), blob);
+  } catch {
+    /* quota / private mode — caching is best-effort only */
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Streaming reads with progress + stall watchdog                      */
+/* ------------------------------------------------------------------ */
 
 async function errorMessageFrom(res: Response): Promise<string | null> {
   try {
@@ -38,9 +101,180 @@ async function errorMessageFrom(res: Response): Promise<string | null> {
   return null;
 }
 
+/** fetch() that only bounds the time-to-headers; the body is watchdogged separately. */
+async function fetchWithHeaderTimeout(
+  url: string,
+  init: RequestInit,
+  ms = HEADER_TIMEOUT_MS
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Read a response body fully, reporting cumulative bytes and aborting
+ * if the stream goes silent for INACTIVITY_MS. Returns the byte parts
+ * (memory-bounded streams keep parts instead of one giant buffer).
+ */
+async function readBodyParts(
+  res: Response,
+  opts: { onProgress?: DriveDownloadProgress; total?: number } = {}
+): Promise<Uint8Array[]> {
+  const { onProgress, total } = opts;
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    onProgress?.(buf.byteLength, total);
+    return [buf];
+  }
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let loaded = 0;
+  let lastReported = 0;
+  let stalled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      stalled = true;
+      void reader.cancel().catch(() => {});
+    }, INACTIVITY_MS);
+  };
+  arm();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      arm();
+      if (value && value.byteLength) {
+        parts.push(value);
+        loaded += value.byteLength;
+        if (onProgress && loaded - lastReported >= 256 * 1024) {
+          lastReported = loaded;
+          onProgress(loaded, total);
+        }
+      }
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (stalled) {
+    throw new Error(
+      `Download stalled (no data for ${Math.round(INACTIVITY_MS / 1000)}s).`
+    );
+  }
+  onProgress?.(loaded, total);
+  return parts;
+}
+
+async function partsToBlob(res: Response, parts: Uint8Array[]): Promise<Blob> {
+  const ct = res.headers.get("content-type") || "";
+  const type = ct.includes("text/html") ? "" : ct.split(";")[0].trim();
+  return new Blob(parts as BlobPart[], type ? { type } : undefined);
+}
+
+/* ------------------------------------------------------------------ */
+/* Parallel chunked download via the same-origin /api/drive function   */
+/* ------------------------------------------------------------------ */
+
+async function downloadChunk(
+  baseUrl: string,
+  id: string,
+  chunk: ByteRange,
+  totalSize: number
+): Promise<Blob> {
+  const expected = chunk.end - chunk.start + 1;
+  let lastErr: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetchWithHeaderTimeout(`${baseUrl}?id=${encodeURIComponent(id)}`, {
+        headers: { Range: `bytes=${chunk.start}-${chunk.end}` },
+        cache: "no-store",
+      });
+      const ct = res.headers.get("content-type") || "";
+      const wholeFileOnly =
+        res.status === 200 && !(chunk.start === 0 && chunk.end === totalSize - 1);
+      if (res.status !== 206 && !wholeFileOnly) {
+        const msg = (await errorMessageFrom(res)) || `HTTP ${res.status}`;
+        try {
+          await res.body?.cancel();
+        } catch {}
+        throw new Error(
+          ct.includes("text/html") && res.ok
+            ? "the /api/drive route returned a web page instead of file bytes (function not deployed on this domain)"
+            : `chunk download failed: ${msg}`
+        );
+      }
+      if (wholeFileOnly) {
+        try {
+          await res.body?.cancel();
+        } catch {}
+        throw new Error(
+          "the proxy ignored the Range header and returned the whole file for a chunk"
+        );
+      }
+      const parts = await readBodyParts(res);
+      const blob = await partsToBlob(res, parts);
+      if (blob.size !== expected) {
+        throw new Error(
+          `chunk size mismatch (got ${blob.size} bytes, expected ${expected})`
+        );
+      }
+      return blob;
+    } catch (e) {
+      lastErr = e as Error;
+      // One retry absorbs transient network hiccups; a second failure
+      // aborts the whole chunked attempt (caller falls back cleanly).
+    }
+  }
+  throw lastErr || new Error("chunk download failed");
+}
+
+async function downloadChunked(
+  baseUrl: string,
+  id: string,
+  totalSize: number,
+  onProgress?: DriveDownloadProgress
+): Promise<Blob> {
+  const chunks = planChunks(totalSize);
+  const slots = new Array<Blob>(chunks.length);
+  let next = 0;
+  let loaded = 0;
+  let failure: Error | null = null;
+  const worker = async () => {
+    while (!failure) {
+      const i = next++;
+      if (i >= chunks.length) return;
+      try {
+        const blob = await downloadChunk(baseUrl, id, chunks[i], totalSize);
+        slots[i] = blob;
+        loaded += blob.size;
+        onProgress?.(loaded, totalSize);
+      } catch (e) {
+        if (!failure) failure = e as Error;
+        return;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(DRIVE_CHUNK_CONCURRENCY, chunks.length) }, worker)
+  );
+  if (failure) throw failure;
+  return new Blob(slots);
+}
+
+/* ------------------------------------------------------------------ */
+/* Main entry point                                                    */
+/* ------------------------------------------------------------------ */
+
 export async function fetchDriveFile(
   externalFileId: string,
-  filename: string
+  filename: string,
+  onProgress?: DriveDownloadProgress
 ): Promise<Blob> {
   if (!externalFileId) {
     throw new Error(
@@ -50,26 +284,63 @@ export async function fetchDriveFile(
   // Tolerate full share URLs in the stored reference.
   const id = normalizeDriveRef(externalFileId)?.id || externalFileId;
 
-  // 1) Explicit proxy backend.
+  // 0) Device cache — reopening a downloaded comic is instant.
+  const cached = await cacheGet(id);
+  if (cached) {
+    onProgress?.(cached.size, cached.size);
+    return cached;
+  }
+
+  // 1) Explicit proxy backend (single stream).
   if (DRIVE_PROXY) {
-    const res = await fetch(`${DRIVE_PROXY}?id=${encodeURIComponent(id)}`);
+    const res = await fetchWithHeaderTimeout(
+      `${DRIVE_PROXY}?id=${encodeURIComponent(id)}`,
+      {}
+    );
     if (!res.ok) {
       const msg = await errorMessageFrom(res);
       throw new Error(
         msg || `Could not retrieve "${filename}" from Google Drive (HTTP ${res.status}).`
       );
     }
-    return res.blob();
+    const len = Number(res.headers.get("content-length") || 0) || undefined;
+    const blob = await partsToBlob(res, await readBodyParts(res, { onProgress, total: len }));
+    void cacheSet(id, blob);
+    return blob;
   }
 
-  // 2) Same-origin serverless proxy (Vercel /api/drive). Every outcome is
-  //    recorded so the final error can say exactly which stage failed —
-  //    "function not deployed" and "Google blocked us" need different fixes.
+  // 2) Same-origin serverless proxy (Vercel /api/drive). Every outcome
+  //    is recorded so the final error can say exactly which stage
+  //    failed — "function not deployed" and "Google blocked us" need
+  //    different fixes.
   let apiNote: string | null = null;
+  const meta = await fetchDriveMeta(id).catch(() => null);
+  const totalSize = meta?.size;
+
+  if (totalSize && totalSize >= CHUNKED_MIN_SIZE) {
+    try {
+      const blob = await downloadChunked("/api/drive", id, totalSize, onProgress);
+      void cacheSet(id, blob);
+      return blob;
+    } catch (e) {
+      apiNote = `chunked download → ${(e as Error).message}`;
+    }
+  }
+
   try {
-    const res = await fetch(`/api/drive?id=${encodeURIComponent(id)}`);
+    const res = await fetchWithHeaderTimeout(
+      `/api/drive?id=${encodeURIComponent(id)}`,
+      {}
+    );
     const ct = res.headers.get("content-type") || "";
-    if (res.ok && !ct.includes("text/html")) return res.blob();
+    if (res.status === 206 || (res.ok && !ct.includes("text/html"))) {
+      const blob = await partsToBlob(
+        res,
+        await readBodyParts(res, { onProgress, total: totalSize })
+      );
+      void cacheSet(id, blob);
+      return blob;
+    }
     if (res.ok) {
       apiNote =
         "the /api/drive route returned the app page instead of the file (the serverless function is not deployed on this domain)";
@@ -80,18 +351,23 @@ export async function fetchDriveFile(
         (await errorMessageFrom(res)) ||
         `the /api/drive function failed with HTTP ${res.status}`;
     }
-  } catch {
-    apiNote = "the /api/drive request itself failed (network)";
+  } catch (e) {
+    if (!apiNote) {
+      apiNote =
+        e instanceof Error && e.name === "AbortError"
+          ? "the /api/drive request timed out waiting for Google Drive"
+          : `the /api/drive request itself failed (${(e as Error).message || "network"})`;
+    }
   }
   const triedApi = apiNote ? `/api/drive → ${apiNote}; ` : "";
 
-  // 3) Direct public download link.
+  // 3) Direct public download link (last resort).
   const url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(
     id
   )}&export=download&confirm=t`;
   let res: Response;
   try {
-    res = await fetch(url);
+    res = await fetchWithHeaderTimeout(url, {});
   } catch {
     throw new Error(
       `Couldn't open "${filename}" from Google Drive. Tried: ${triedApi}direct download link → blocked by the browser (CORS). The fix is deploying the /api/drive Vercel function shipped in this repo (check the deployment includes it), or setting VITE_DRIVE_PROXY.`
@@ -104,11 +380,19 @@ export async function fetchDriveFile(
   }
   const ct = res.headers.get("content-type") || "";
   if (ct.includes("text/html")) {
+    try {
+      await res.body?.cancel();
+    } catch {}
     throw new Error(
       `Couldn't open "${filename}" from Google Drive. Tried: ${triedApi}direct download link → Google returned a web page instead of the file (confirmation interstitial — usually files over ~100MB — or not shared publicly).`
     );
   }
-  return res.blob();
+  const blob = await partsToBlob(
+    res,
+    await readBodyParts(res, { onProgress, total: totalSize })
+  );
+  void cacheSet(id, blob);
+  return blob;
 }
 
 export interface DriveMeta {
@@ -159,7 +443,7 @@ export async function fetchDriveMeta(
     : [`/api/drive?id=${encodeURIComponent(id)}&meta=1`];
   for (const u of bases) {
     try {
-      const res = await fetch(u);
+      const res = await fetchWithHeaderTimeout(u, {}, 15_000);
       if (!res.ok) continue;
       const ct = res.headers.get("content-type") || "";
       if (ct.includes("text/html")) continue; // SPA shell in dev — not metadata
@@ -180,7 +464,7 @@ export async function fetchDriveMeta(
 export function normalizeDriveRef(input: string): { id: string } | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
-  if (/^[0-9a-fA-F]{25,40}$/.test(trimmed)) return { id: trimmed };
+  if (/^[0-9A-Za-z_-]{25,40}$/.test(trimmed)) return { id: trimmed };
   const m = trimmed.match(/[?&/]file[/=]([0-9a-zA-Z_-]{25,40})/);
   if (m) return { id: m[1] };
   const m2 = trimmed.match(/\/d\/([\w-]{25,40})/);

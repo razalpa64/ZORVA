@@ -2,12 +2,19 @@
 //
 // Why: browsers fetching drive.usercontent.google.com directly get
 // CORS/redirect failures, so "direct" links fail in production even for
-// public files. Fetching server-side (this function) avoids CORS and the
-// download-confirmation interstitial in most cases.
+// public files. Fetching server-side (this function) avoids CORS.
 //
 // Routes:
 //   GET /api/drive?id=<fileId>        -> streams the file bytes
 //   GET /api/drive?id=<fileId>&meta=1 -> JSON { name, size, mimeType }
+//   Header `Range: bytes=start-end` on the file route -> 206 partial
+//   content for exactly that byte range. If Google ignores the Range
+//   header (200 full body), the slice is cut server-side instead, so
+//   clients can always rely on receiving precisely the requested bytes.
+//
+// The reader downloads large files as parallel range chunks: no single
+// invocation streams for long (no function-timeout kills mid-download),
+// and independent chunks transfer concurrently.
 //
 // Env (server-side only, never shipped to the browser):
 //   DRIVE_API_KEY / GOOGLE_DRIVE_API_KEY — optional Google API key with
@@ -19,7 +26,7 @@
 // ESM (.js) because this package is `"type": "module"` — the canonical
 // Vercel function format.
 
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 
 export const config = { maxDuration: 60 };
 
@@ -48,20 +55,86 @@ function filenameFromDisposition(cd) {
   }
 }
 
-async function fetchUpstream(id) {
+/** Parse `bytes=start-end` / `bytes=start-`. Returns null for anything else. */
+export function parseRange(header) {
+  if (typeof header !== "string") return null;
+  const m = header.match(/^bytes=(\d+)-(\d*)$/);
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = m[2] === "" ? null : Number(m[2]);
+  if (!Number.isSafeInteger(start) || start < 0) return null;
+  if (end !== null && (!Number.isSafeInteger(end) || end < start)) return null;
+  return { start, end };
+}
+
+async function fetchUpstream(id, rangeHeader) {
+  const init = rangeHeader ? { headers: { Range: rangeHeader } } : undefined;
   const key = apiKey();
   if (key) {
     return fetch(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
         id
-      )}?alt=media&key=${encodeURIComponent(key)}`
+      )}?alt=media&key=${encodeURIComponent(key)}`,
+      init
     );
   }
   return fetch(
     `https://drive.usercontent.google.com/download?id=${encodeURIComponent(
       id
-    )}&export=download&confirm=t`
+    )}&export=download&confirm=t`,
+    init
   );
+}
+
+/**
+ * Cut bytes [start, end] (inclusive) out of a stream. Used when the
+ * upstream ignores Range and sends the whole file: the slice still
+ * goes out as a correct 206, without buffering anything in memory.
+ */
+function sliceStream(source, start, end) {
+  const want = end - start + 1;
+  let skipped = 0;
+  let taken = 0;
+  let finished = false;
+  const t = new Transform({
+    transform(chunk, _enc, cb) {
+      if (finished) return cb();
+      let buf = chunk;
+      if (skipped < start) {
+        const cut = Math.min(start - skipped, buf.length);
+        skipped += cut;
+        buf = buf.subarray(cut);
+      }
+      if (buf.length) {
+        const allowed = want - taken;
+        if (buf.length > allowed) buf = buf.subarray(0, allowed);
+        taken += buf.length;
+        this.push(buf);
+        if (taken >= want) {
+          finished = true;
+          this.push(null);
+          try {
+            source.destroy();
+          } catch {}
+        }
+      }
+      cb();
+    },
+  });
+  source.pipe(t);
+  return t;
+}
+
+function pipeToResponse(res, nodeStream) {
+  try {
+    res.flushHeaders?.();
+  } catch {}
+  res.on("close", () => {
+    try {
+      nodeStream.destroy();
+    } catch {}
+  });
+  nodeStream.pipe(res);
 }
 
 export default async function handler(req, res) {
@@ -125,8 +198,12 @@ export default async function handler(req, res) {
       });
     }
 
-    const up = await fetchUpstream(id);
-    if (!up.ok) {
+    const range = parseRange(req.headers?.range);
+    const up = await fetchUpstream(
+      id,
+      range ? `bytes=${range.start}-${range.end ?? ""}` : undefined
+    );
+    if (!up.ok && up.status !== 206) {
       return sendJson(res, 502, {
         error: `Drive download failed (HTTP ${up.status}). Check the file is shared as "Anyone with the link".`,
       });
@@ -141,19 +218,63 @@ export default async function handler(req, res) {
           "Google returned a web page instead of the file (download-confirmation interstitial, common for large files). Set DRIVE_API_KEY in the server environment to fetch large files reliably.",
       });
     }
-    res.statusCode = 200;
+
+    const nodeStream = up.body ? Readable.fromWeb(up.body) : null;
+
+    // Bounded range request.
+    if (range && range.end !== null) {
+      if (up.status === 206) {
+        // Upstream honored Range: pass its exact framing through.
+        res.statusCode = 206;
+        res.setHeader("content-type", ct || "application/octet-stream");
+        const cr = up.headers.get("content-range");
+        if (cr) res.setHeader("content-range", cr);
+        const len206 = up.headers.get("content-length");
+        if (len206) res.setHeader("content-length", len206);
+        res.setHeader("accept-ranges", "bytes");
+        res.setHeader("cache-control", "no-store");
+        if (nodeStream) return pipeToResponse(res, nodeStream);
+        return res.end(Buffer.from(await up.arrayBuffer()));
+      }
+      // Upstream ignored Range (200 full body): slice server-side.
+      const totalLen = up.headers.get("content-length");
+      const total = totalLen ? Number(totalLen) : NaN;
+      const end = Number.isFinite(total)
+        ? Math.min(range.end, total - 1)
+        : range.end;
+      res.statusCode = 206;
+      res.setHeader("content-type", ct || "application/octet-stream");
+      res.setHeader(
+        "content-range",
+        `bytes ${range.start}-${end}/${Number.isFinite(total) ? total : "*"}`
+      );
+      res.setHeader("content-length", String(end - range.start + 1));
+      res.setHeader("accept-ranges", "bytes");
+      res.setHeader("cache-control", "no-store");
+      if (nodeStream) return pipeToResponse(res, sliceStream(nodeStream, range.start, end));
+      const buf = Buffer.from(await up.arrayBuffer());
+      return res.end(buf.subarray(range.start, end + 1));
+    }
+
+    // Full download. Deliberately do NOT forward the upstream
+    // content-length: if the fetch layer decompresses the stream, the
+    // forwarded length can disagree with the actual bytes and the
+    // browser stalls forever waiting for more. Chunked framing is
+    // always consistent. (Range passthrough above keeps lengths
+    // because a 206 chunk is identity-framed by the upstream.)
+    res.statusCode = up.status === 206 ? 206 : 200;
     res.setHeader("content-type", ct || "application/octet-stream");
-    const len = up.headers.get("content-length");
-    if (len) res.setHeader("content-length", len);
+    if (up.status === 206) {
+      const cr = up.headers.get("content-range");
+      if (cr) res.setHeader("content-range", cr);
+      res.setHeader("accept-ranges", "bytes");
+    }
     res.setHeader(
       "cache-control",
       "public, max-age=3600, stale-while-revalidate=86400"
     );
-    if (up.body) {
-      Readable.fromWeb(up.body).pipe(res);
-    } else {
-      res.end(Buffer.from(await up.arrayBuffer()));
-    }
+    if (nodeStream) return pipeToResponse(res, nodeStream);
+    return res.end(Buffer.from(await up.arrayBuffer()));
   } catch {
     if (!res.headersSent) {
       sendJson(res, 502, { error: "Drive proxy failed to reach Google Drive." });
@@ -164,4 +285,3 @@ export default async function handler(req, res) {
     }
   }
 }
-

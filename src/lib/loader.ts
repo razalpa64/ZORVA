@@ -20,6 +20,24 @@ export async function openComic(
   }
 }
 
+/** Sniff a comic blob's real format from magic bytes (Drive serves most
+ *  files as application/octet-stream, so the MIME type can't be trusted
+ *  to pick the parser). Falls back to the declared MIME type. */
+export async function detectComicKind(blob: Blob): Promise<ComicKind> {
+  try {
+    const head = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
+    const starts = (...sig: number[]) => sig.every((b, i) => head[i] === b);
+    if (starts(0x25, 0x50, 0x44, 0x46)) return "pdf"; // %PDF
+    if (starts(0x50, 0x4b, 0x03, 0x04)) return "cbz"; // PK zip
+    if (starts(0x52, 0x61, 0x72, 0x21, 0x1a, 0x07)) return "cbr"; // Rar!
+  } catch {
+    /* fall through to MIME heuristics */
+  }
+  if (blob.type.includes("pdf")) return "pdf";
+  if (blob.type.includes("zip")) return "cbz";
+  return "cbr";
+}
+
 /** Build a cover thumbnail (data URL) from page 0. */
 export async function makeCoverThumb(
   doc: ComicDocument,
