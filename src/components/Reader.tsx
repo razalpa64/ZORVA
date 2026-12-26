@@ -44,8 +44,18 @@ const PAPER_THEMES: Record<string, string> = {
 export default function Reader(props: ReaderProps) {
   const { id, pageCache, pageCount, title, initialSpread, onClose } = props;
 
-  const [mode, setMode] = useState<ReadingMode>("book");
-  const [quality, setQuality] = useState<Quality>("realistic");
+  // Phones start in single-page mode (never force a tiny spread onto a
+  // narrow screen); anyone can still switch to Book in settings.
+  const [mode, setMode] = useState<ReadingMode>(() =>
+    typeof window !== "undefined" && window.innerWidth < 640 ? "single" : "book"
+  );
+  // Respect the OS reduced-motion preference by defaulting to instant turns.
+  const [quality, setQuality] = useState<Quality>(() =>
+    typeof window !== "undefined" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? "instant"
+      : "realistic"
+  );
   const [dir, setDir] = useState<Dir>("ltr");
   const [bg, setBg] = useState<"ivory" | "charcoal" | "black" | "neutral">("charcoal");
   const [k, setK] = useState(Math.min(initialSpread, Math.max(0, totalSpreads(pageCount) - 1)));

@@ -8,6 +8,7 @@ import {
 } from "react";
 import {
   BLANK,
+  CurlSheetState,
   drawBookFrame,
   FrameState,
   Layout,
@@ -15,6 +16,13 @@ import {
   Quality,
   TurnState,
 } from "../lib/book";
+import {
+  PageRect,
+  Pt,
+  clampDragPoint,
+  computeCurl,
+  mirrorAcrossSpine,
+} from "../lib/curl";
 import { PageCache } from "../lib/pageCache";
 import {
   clampSpread,
@@ -58,16 +66,30 @@ interface Drag {
   forward: boolean;
   /** page the user grabbed: which side of the spine it started on */
   side: "left" | "right";
-  /** fraction of pageW from the spine to the grab point (0..1) */
-  grabU: number;
-  /** smoothed turn progress 0..1 (angle fraction) */
+  /** anchor corner minus grab point: the corner rides at a fixed offset from the cursor */
+  grabOffset: Pt;
+  corner: Pt | null;
+  rect: PageRect | null;
+  smoothP: Pt | null;
+  /** curl travel fraction 0..1 */
   progress: number;
-  /** recent (time, progress) samples for release velocity */
-  samples: { t: number; p: number }[];
+  /** recent (time, fraction) samples for release velocity */
+  samples: { t: number; f: number }[];
   turnStarted: boolean;
 }
 
 type EaseKind = "inout" | "out";
+
+interface CurlAnim {
+  from: Pt;
+  to: Pt;
+  t0: number;
+  dur: number;
+  destK: number;
+  swapped: boolean;
+  ease: EaseKind;
+  arc: number;
+}
 
 interface AnimState {
   from: number;
@@ -116,6 +138,8 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
 
     const turnRef = useRef<TurnState | null>(null);
     const animRef = useRef<AnimState | null>(null);
+    const curlRef = useRef<CurlSheetState | null>(null);
+    const curlAnimRef = useRef<CurlAnim | null>(null);
     const [ready, setReady] = useState(false);
     const [pageError, setPageError] = useState<string | null>(null);
     const dragRef = useRef<Drag>({
@@ -126,7 +150,10 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
       axis: null,
       forward: true,
       side: "right",
-      grabU: 1,
+      grabOffset: { x: 0, y: 0 },
+      corner: null,
+      rect: null,
+      smoothP: null,
       progress: 0,
       samples: [],
       turnStarted: false,
@@ -186,11 +213,24 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
       if (!ctx || !layout) return;
       const spread = getSpread(animKRef.current, pageCount, dir);
       const turn = turnRef.current;
+      const curl = curlRef.current;
+      const before = animKRef.current <= 0 ? 0 : 2 * animKRef.current - 1;
+      const lastIdx = Math.max(spread.L, spread.R);
+      const after = Math.max(0, pageCount - 1 - lastIdx);
       const frame: FrameState = {
         layout,
-        leftIndex: turn ? turn.underLeft : spread.L,
-        rightIndex: turn ? turn.underRight : spread.R,
-        turn: turn || undefined,
+        leftIndex: curl ? curl.underLeft : turn ? turn.underLeft : spread.L,
+        rightIndex: curl
+          ? curl.underRight
+          : turn
+            ? turn.underRight
+            : spread.R,
+        turn: curl ? undefined : turn || undefined,
+        curlSheet: curl || undefined,
+        stacks:
+          dir === "ltr"
+            ? { left: before, right: after }
+            : { left: after, right: before },
         paper,
         quality,
       };
@@ -254,9 +294,85 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
       };
     }, []);
 
+    /* ------------------------------------------------- curl (realistic) */
+    const pageRectFor = useCallback(
+      (side: "left" | "right"): PageRect | null => {
+        const L = layoutRef.current;
+        if (!L) return null;
+        const spineX = L.bookX + L.pageW;
+        return side === "right"
+          ? { x: spineX, y: L.bookY, w: L.pageW, h: L.pageH, spineX, side }
+          : { x: L.bookX, y: L.bookY, w: L.pageW, h: L.pageH, spineX, side };
+      },
+      []
+    );
+
+    const cornerFor = (rect: PageRect, bottom: boolean): Pt => ({
+      x: rect.side === "right" ? rect.x + rect.w : rect.x,
+      y: bottom ? rect.y + rect.h : rect.y,
+    });
+
+    const startCurlAnim = useCallback(
+      (fromP: Pt, toP: Pt, ease: EaseKind, dur: number, destK: number, arc: number) => {
+        curlAnimRef.current = {
+          from: { x: fromP.x, y: fromP.y },
+          to: { x: toP.x, y: toP.y },
+          t0: performance.now(),
+          dur: Math.max(60, dur),
+          destK,
+          swapped: destK < 0,
+          ease,
+          arc,
+        };
+      },
+      []
+    );
+
+    const startCurlTurn = useCallback(
+      (forward: boolean, fromP?: Pt, ease: EaseKind = "inout") => {
+        const info = turnPages(animKRef.current, pageCount, dir, forward);
+        if (info.destK < 0 || info.destK > totalSpreads(pageCount) - 1)
+          return false;
+        const rect = pageRectFor(info.side);
+        if (!rect) return false;
+        const corner = cornerFor(rect, true);
+        const target = mirrorAcrossSpine(rect, corner);
+        const from = fromP ?? corner;
+        curlRef.current = {
+          geom: computeCurl(rect, corner, from),
+          front: info.front,
+          back: info.back,
+          side: info.side,
+          rect,
+          underLeft: info.underLeft,
+          underRight: info.underRight,
+        };
+        const total = Math.max(
+          1,
+          Math.hypot(target.x - corner.x, target.y - corner.y)
+        );
+        const travelled = Math.hypot(from.x - corner.x, from.y - corner.y);
+        const remain = Math.max(0, 1 - travelled / total);
+        const dur =
+          ease === "inout"
+            ? FULL_TURN_MS
+            : Math.min(680, Math.max(190, 680 * remain));
+        startCurlAnim(from, target, ease, dur, info.destK, ease === "inout" ? rect.h * 0.045 : 0);
+        renderFrameRef.current();
+        return true;
+      },
+      [pageCount, dir, pageRectFor, startCurlAnim]
+    );
+
     const startTurn = useCallback(
       (forward: boolean) => {
-        if (turnRef.current || dragRef.current.active) return;
+        if (
+          turnRef.current ||
+          curlRef.current ||
+          curlAnimRef.current ||
+          dragRef.current.active
+        )
+          return;
         const info = turnPages(k, pageCount, dir, forward);
         if (info.destK < 0 || info.destK > totalSpreads(pageCount) - 1) return;
         if (instant) {
@@ -266,6 +382,10 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
           setK(next);
           return;
         }
+        if (quality === "realistic") {
+          startCurlTurn(forward);
+          return;
+        }
         if (info.front === BLANK || info.back === BLANK) {
           animKRef.current = info.destK;
           setK(info.destK);
@@ -273,7 +393,7 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
         }
         startTurnInternal(forward, 0, "inout");
       },
-      [instant, k, pageCount, dir, setK, startTurnInternal]
+      [instant, k, pageCount, dir, setK, quality, startTurnInternal, startCurlTurn]
     );
 
     // External controls (reader prev/next buttons) animate exactly like a
@@ -291,6 +411,37 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
     useEffect(() => {
       let raf = 0;
       const loop = (t: number) => {
+        const ca = curlAnimRef.current;
+        const cs = curlRef.current;
+        if (ca && cs) {
+          const cpr = ca.dur <= 0 ? 1 : Math.min(1, (t - ca.t0) / ca.dur);
+          const ce = ca.ease === "inout" ? easeInOutCubic(cpr) : easeOutCubic(cpr);
+          const P: Pt = {
+            x: ca.from.x + (ca.to.x - ca.from.x) * ce,
+            y:
+              ca.from.y +
+              (ca.to.y - ca.from.y) * ce -
+              Math.sin(Math.PI * ce) * ca.arc,
+          };
+          cs.geom = computeCurl(cs.rect, cs.geom.corner, P);
+          if (!ca.swapped && cs.geom.frac >= 0.5) {
+            ca.swapped = true;
+            if (ca.destK >= 0) {
+              animKRef.current = ca.destK;
+              setKRef.current(ca.destK);
+            }
+          }
+          renderFrameRef.current();
+          if (cpr >= 1) {
+            curlAnimRef.current = null;
+            if (ca.destK >= 0 && !ca.swapped) {
+              animKRef.current = ca.destK;
+              setKRef.current(ca.destK);
+            }
+            curlRef.current = null;
+            renderFrameRef.current();
+          }
+        }
         const a = animRef.current;
         const turn = turnRef.current;
         if (a && turn) {
@@ -390,44 +541,29 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
     }, [buildProvider, renderFrame]);
 
     /* -------------------------------------------------------------- pointers */
-    // Physical drag model: you grab a page and the grabbed point stays
-    // under the cursor. Progress comes from the cursor's angle around
-    // the spine (not raw travel distance), is smoothed so the paper
-    // feels weighty rather than jittery, and on release the turn either
-    // continues from exactly that progress (throw/snap) or settles back
-    // flat — never a restart-from-zero jump.
-    const dragTargetP = (d: Drag, x: number) => {
-      const layout = layoutRef.current;
-      if (!layout) return 0;
-      const spineX = layout.bookX + layout.pageW;
-      // Floor the grab distance so grabbing near the spine doesn't make
-      // the page hypersensitive to tiny mouse movements.
-      const uEff = Math.max(0.45, d.grabU);
-      const c =
-        d.side === "right"
-          ? (x - spineX) / (uEff * layout.pageW)
-          : (spineX - x) / (uEff * layout.pageW);
-      return Math.acos(Math.max(-1, Math.min(1, c))) / Math.PI;
-    };
-
+    // Curl drag model: grab any point of a page; its nearest outer corner
+    // becomes the anchor and rides at a fixed offset from the cursor, so
+    // the sheet peels from exactly where you took hold. The crease,
+    // artwork deformation, reverse face and cast shadow all derive from
+    // the drag point each frame (src/lib/curl.ts). Release past the
+    // threshold (or with enough flick velocity) and the throw completes
+    // from the current position; release early and the sheet settles
+    // back flat — no restarts, no teleports.
     const onPointerDown = (e: React.PointerEvent) => {
-      if (turnRef.current) return;
+      if (turnRef.current || curlRef.current || curlAnimRef.current) return;
       const rect = canvasRef.current!.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      let side: "left" | "right" = "right";
-      let grabU = 1;
       const layout = layoutRef.current;
-      if (layout) {
-        const spineX = layout.bookX + layout.pageW;
-        side = x >= spineX ? "right" : "left";
-        grabU = Math.max(
-          0,
-          Math.min(1, Math.abs(x - spineX) / Math.max(1, layout.pageW))
-        );
-      }
+      const spineX = layout ? layout.bookX + layout.pageW : rect.width / 2;
+      const side: "left" | "right" = x >= spineX ? "right" : "left";
+      const pRect = pageRectFor(side);
+      const bottom = layout
+        ? y >= layout.bookY + layout.pageH / 2
+        : y >= rect.height / 2;
+      const corner = pRect ? cornerFor(pRect, bottom) : null;
       // Grabbed the "next" page of reading order? Pulling it over turns
-      // forward; pulling the other page turns back. Other drags = nothing.
+      // forward; pulling the other page turns back.
       const forward = (side === "right") !== (dir === "rtl");
       dragRef.current = {
         active: true,
@@ -437,7 +573,12 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
         axis: null,
         forward,
         side,
-        grabU,
+        grabOffset: corner
+          ? { x: corner.x - x, y: corner.y - y }
+          : { x: 0, y: 0 },
+        corner,
+        rect: pRect,
+        smoothP: null,
         progress: 0,
         samples: [],
         turnStarted: false,
@@ -447,7 +588,7 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
 
     const onPointerMove = (e: React.PointerEvent) => {
       const d = dragRef.current;
-      if (!d.active || animRef.current) return;
+      if (!d.active || animRef.current || curlAnimRef.current) return;
       const rect = canvasRef.current!.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
@@ -458,80 +599,111 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
           d.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
         }
       }
-      if (d.axis !== "x") return;
+      if (d.axis !== "x" || !d.rect || !d.corner) return;
 
       const info = turnPages(animKRef.current, pageCount, dir, d.forward);
       const valid =
         info.destK >= 0 && info.destK <= totalSpreads(pageCount) - 1;
       if (!valid) {
-        turnRef.current = null;
+        curlRef.current = null;
         d.turnStarted = false;
         d.progress = 0;
+        d.smoothP = null;
         renderFrameRef.current();
         return;
       }
 
-      const target = dragTargetP(d, x);
-      // Weighty smoothing: the sheet chases the cursor, never jumps.
-      d.progress += (target - d.progress) * 0.45;
-      d.samples.push({ t: performance.now(), p: d.progress });
+      const rawP: Pt = { x: x + d.grabOffset.x, y: y + d.grabOffset.y };
+      const clamped = clampDragPoint(d.rect, d.corner, rawP);
+      if (!d.smoothP) {
+        d.smoothP = clamped;
+      } else {
+        // Slight smoothing: the sheet chases the hand without jitter.
+        d.smoothP = {
+          x: d.smoothP.x + (clamped.x - d.smoothP.x) * 0.55,
+          y: d.smoothP.y + (clamped.y - d.smoothP.y) * 0.55,
+        };
+      }
+
+      const geom = computeCurl(d.rect, d.corner, d.smoothP);
+      d.progress = geom.frac;
+      d.samples.push({ t: performance.now(), f: geom.frac });
       if (d.samples.length > 6) d.samples.shift();
 
       if (!d.turnStarted) {
-        turnRef.current = {
-          side: info.side,
-          p: d.progress,
+        curlRef.current = {
+          geom,
           front: info.front,
           back: info.back,
+          side: info.side,
+          rect: d.rect,
           underLeft: info.underLeft,
           underRight: info.underRight,
         };
         d.turnStarted = true;
+      } else if (curlRef.current) {
+        curlRef.current.geom = geom;
       }
-      if (turnRef.current) turnRef.current.p = d.progress;
       renderFrameRef.current();
     };
 
-    /** Release velocity in progress/sec, from recent drag samples. */
+    /** Release velocity in fraction/sec, from recent drag samples. */
     const dragVelocity = (d: Drag) => {
-      const s = d.samples;
-      if (s.length < 2) return 0;
-      const last = s[s.length - 1];
-      let prev = s[0];
-      for (let idx = s.length - 1; idx >= 0; idx--) {
-        if (last.t - s[idx].t >= 60) {
-          prev = s[idx];
+      const smp = d.samples;
+      if (smp.length < 2) return 0;
+      const last = smp[smp.length - 1];
+      let prev = smp[0];
+      for (let idx = smp.length - 1; idx >= 0; idx--) {
+        if (last.t - smp[idx].t >= 60) {
+          prev = smp[idx];
           break;
         }
       }
       const dt = (last.t - prev.t) / 1000;
-      return dt > 0.005 ? (last.p - prev.p) / dt : 0;
+      return dt > 0.005 ? (last.f - prev.f) / dt : 0;
     };
 
     const endDrag = (allowCommit: boolean) => {
       const d = dragRef.current;
       if (!d.active) return;
       d.active = false;
-      const vp = dragVelocity(d);
+      const vf = dragVelocity(d);
+      const f = d.progress;
       const commit =
         allowCommit &&
         d.axis === "x" &&
-        (d.progress > 0.2 ||
-          d.progress > 0.92 ||
-          (vp > 1.1 && d.progress > 0.04));
-      if (commit) {
+        (f > 0.35 || f > 0.85 || (vf > 1.2 && f > 0.08));
+      const cs = curlRef.current;
+      if (commit && cs && d.smoothP) {
         const info = turnPages(animKRef.current, pageCount, dir, d.forward);
-        if (instant || info.front === BLANK || info.back === BLANK) {
-          turnRef.current = null;
+        if (instant) {
+          curlRef.current = null;
           animKRef.current = info.destK;
           setKRef.current(info.destK);
           renderFrameRef.current();
         } else {
-          // Continue from the grabbed position — the throw carries on.
-          startTurnInternal(d.forward, d.progress, "out");
+          const target = mirrorAcrossSpine(cs.rect, cs.geom.corner);
+          startCurlAnim(
+            d.smoothP,
+            target,
+            "out",
+            Math.min(680, Math.max(190, 680 * (1 - f))),
+            info.destK,
+            0
+          );
         }
-      } else if (turnRef.current) {
-        animateBack(d.progress);
+      } else if (commit && !cs) {
+        startTurn(d.forward);
+      } else if (cs && d.smoothP) {
+        // Settle back flat to the anchor corner — smoothly, in place.
+        startCurlAnim(
+          d.smoothP,
+          cs.geom.corner,
+          "out",
+          Math.min(520, Math.max(140, 140 + 380 * f)),
+          -1,
+          0
+        );
       } else {
         renderFrameRef.current();
       }
@@ -565,7 +737,13 @@ const BookCanvas = forwardRef<BookCanvasHandle, BookCanvasProps>(
     const onPointerCancel = () => endDrag(false);
 
     const onWheel = (e: React.WheelEvent) => {
-      if (turnRef.current || dragRef.current.active) return;
+      if (
+        turnRef.current ||
+        curlRef.current ||
+        curlAnimRef.current ||
+        dragRef.current.active
+      )
+        return;
       const now = performance.now();
       const acc = wheelAccRef.current;
       if (now - acc.last > 400) acc.acc = 0;

@@ -59,7 +59,38 @@ export function turnPages(
   const cur = getSpread(k, pageCount, dir);
   const destK = forward ? k + 1 : k - 1;
   const dest = getSpread(destK, pageCount, dir);
-  if (forward) {
+  // RTL books are bound on the opposite side: a forward turn lifts the LEFT
+  // sheet (mirroring LTR backward). Branch on the mirrored direction so the
+  // turning sheet always carries front = page being left, back = page being
+  // revealed on the far side. (Previously RTL used the LTR branch, which
+  // paired sheets with the wrong artwork.)
+  // Cover special cases: the cover always sits alone on the right, so
+  // leaving/returning to it flips that sheet in both reading directions.
+  if (forward && k === 0) {
+    return {
+      side: "right" as const,
+      front: cur.R,
+      back: dest.L,
+      underLeft: cur.L,
+      underRight: dest.R,
+      destK,
+    };
+  }
+  if (!forward && destK === 0) {
+    // Back to the cover: in both directions the sheet that lands on the
+    // right showing the cover is lifted from the left (LTR: page 1 sheet;
+    // RTL: the sheet whose back is page 2).
+    return {
+      side: "left" as const,
+      front: cur.L,
+      back: dest.R,
+      underRight: cur.R,
+      underLeft: dest.L,
+      destK,
+    };
+  }
+  const liftRight = dir === "rtl" ? !forward : forward;
+  if (liftRight) {
     return {
       side: "right" as const,
       front: cur.R,
