@@ -66,7 +66,7 @@ export default function Admin() {
     <div className="admin-shell">
       <aside className="admin-nav">
         <div className="admin-brand">
-          <span className="auth-brand-mark">Folio</span>
+          <span className="auth-brand-mark">Zorva<span style={{ color: "var(--accent)" }}>✳</span></span>
           <span className="admin-brand-sub">Admin</span>
         </div>
         <nav>

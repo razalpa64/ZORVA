@@ -6,6 +6,7 @@ import {
   useMemo,
   useState,
 } from "react";
+import { supabase } from "./store";
 import {
   AuthUser,
   AuthResult,
@@ -35,11 +36,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       const u = await getSession();
-      setUserState(u);
-      setLoading(false);
+      if (!cancelled) {
+        setUserState(u);
+        setLoading(false);
+      }
     })();
+
+    // Keep React state in sync with the real Supabase session: token
+    // refresh, sign-in on another tab, and server-side sign-out all flow
+    // through here. Authorization is still re-read from the database.
+    if (!supabase) return;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (cancelled) return;
+      if (event === "SIGNED_OUT" || !session?.user) {
+        setUserState(null);
+        setLoading(false);
+        return;
+      }
+      const fresh = await refreshUser(session.user.id);
+      if (!cancelled && fresh) setUserState(fresh);
+      setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+    };
   }, []);
 
   const signIn = useCallback(async (username: string, password: string) => {

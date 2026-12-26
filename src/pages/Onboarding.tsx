@@ -1,16 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowRight, Check } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import { getCatalog, setGenrePrefs, trackActivity } from "../lib/data";
-import { setSession } from "../lib/auth";
-import { local } from "../lib/store";
+import { completeOnboarding } from "../lib/auth";
 import type { Catalog } from "../lib/data";
 
 /**
- * Onboarding: a new reader picks their favorite genres. This seeds the
- * interest profile before enough reading data exists, so the homepage has
- * an initial understanding rather than being empty.
+ * Onboarding: a new reader picks favorite genres. This seeds the interest
+ * profile before enough reading data exists, so the homepage has an
+ * initial understanding rather than being empty.
  */
 export default function Onboarding() {
   const { user, setUser } = useAuth();
@@ -19,10 +18,9 @@ export default function Onboarding() {
   const [picked, setPicked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
-  // Load genres once.
-  if (!catalog && user) {
-    getCatalog().then(setCatalog);
-  }
+  useEffect(() => {
+    if (user) getCatalog().then(setCatalog);
+  }, [user]);
 
   const toggle = (id: string) => {
     setPicked((p) =>
@@ -37,18 +35,8 @@ export default function Onboarding() {
     for (const g of picked) {
       trackActivity(user.id, { eventType: "explored", genreId: g, value: 2 });
     }
-    if (local) {
-      const u = await local.updateProfile(user.id, { onboardingCompleted: true });
-      if (u) {
-        const fresh = { ...user, onboardingCompleted: true };
-        setUser(fresh);
-        await setSession(fresh);
-      } else {
-        setUser({ ...user, onboardingCompleted: true });
-      }
-    } else {
-      setUser({ ...user, onboardingCompleted: true });
-    }
+    await completeOnboarding(user.id);
+    setUser({ ...user, onboardingCompleted: true });
     setBusy(false);
     navigate("/");
   };
@@ -59,9 +47,17 @@ export default function Onboarding() {
     <div className="onboard-shell">
       <div className="onboard-inner">
         <div className="onboard-head">
-          <h1 className="display">What do you like to read?</h1>
+          <span className="sticker st-lemon" style={{ transform: "rotate(-3deg)", marginBottom: 20 }}>
+            Step one — your tastes
+          </span>
+          <h1>
+            Pick your
+            <br />
+            <span className="serif-it">poison.</span>
+          </h1>
           <p className="onboard-sub">
-            Pick a few genres to personalize your shelf. You can change these anytime.
+            Choose a few genres and ZORVA will start shaping your shelf around
+            what you actually like. You can change everything later.
           </p>
         </div>
 
@@ -73,8 +69,9 @@ export default function Onboarding() {
                 key={g.id}
                 className={`genre-chip ${on ? "is-on" : ""}`}
                 onClick={() => toggle(g.id)}
+                aria-pressed={on}
               >
-                {on && <Check size={16} />}
+                {on && <Check size={16} strokeWidth={3} />}
                 <span>{g.name}</span>
               </button>
             );
@@ -82,10 +79,20 @@ export default function Onboarding() {
         </div>
 
         <div className="onboard-foot">
-          <span className="onboard-count">{picked.length} selected</span>
-          <button className="onboard-next" onClick={finish} disabled={busy || picked.length === 0}>
-            {busy ? "Setting up…" : "Continue"}
-            {!busy && <ArrowRight size={16} />}
+          <span className="onboard-count">
+            {picked.length} selected — up to 6
+          </span>
+          <button
+            className="onboard-next"
+            onClick={finish}
+            disabled={busy || (picked.length === 0 && catalog.genres.length > 0)}
+          >
+            {busy
+              ? "Setting up…"
+              : catalog.genres.length === 0
+                ? "Skip for now"
+                : "Build my shelf"}
+            {!busy && <ArrowRight size={17} />}
           </button>
         </div>
       </div>

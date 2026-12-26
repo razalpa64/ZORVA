@@ -18,6 +18,8 @@ export interface AuthResult {
   user?: AuthUser;
   genericError?: boolean;
   error?: string;
+  /** Supabase email confirmation is pending — no session exists yet. */
+  pendingVerification?: boolean;
 }
 
 /* ------------------------------------------------------------------ */
@@ -43,6 +45,7 @@ export async function getSession(): Promise<AuthUser | null> {
 }
 
 export async function setSession(user: AuthUser) {
+  if (supabase) return; // Supabase Auth persists the session securely itself.
   localStorage.setItem(SESSION_KEY, JSON.stringify(user));
 }
 
@@ -80,13 +83,21 @@ export async function register({
         data: { username, display_name: username },
       },
     });
-    if (error) return { ok: false, genericError: true };
-    // Profile + default role are created by a database trigger (see schema.sql).
-    // We treat the account as pending email verification in production.
+    if (error || !authData.user) return { ok: false, genericError: true };
+    // Profile + default role are created by a database trigger on
+    // auth.users insert (see sql/zorva-setup.sql), using the username we
+    // pass through auth metadata.
+    if (!authData.session) {
+      // Email confirmation is enabled: Supabase has NOT created a session.
+      // The user must confirm their email before signing in — be honest
+      // about it instead of pretending they are logged in.
+      return { ok: true, pendingVerification: true };
+    }
+    const realUser = await resolveSupabaseUser(authData.user.id);
     return {
       ok: true,
-      user: {
-        id: authData.user!.id,
+      user: realUser ?? {
+        id: authData.user.id,
         username,
         email,
         role: "user",
@@ -169,6 +180,29 @@ export async function signInWithUsername({
 }
 
 /* ------------------------------------------------------------------ */
+/* Password reset — resolves username server-side and emails a reset    */
+/* link. Always reports the same generic outcome (no enumeration).      */
+/* ------------------------------------------------------------------ */
+
+export async function requestPasswordReset(username: string): Promise<void> {
+  const u = username.trim();
+  if (!u || !supabase) return;
+  try {
+    const { data } = await supabase.rpc("resolve_username_auth", {
+      p_username: u,
+    });
+    const email = (data?.[0]?.email as string | undefined) || null;
+    if (email) {
+      await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: `${window.location.origin}/login`,
+      });
+    }
+  } catch {
+    /* generic outcome either way */
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Logout — invalidate session + server session.                        */
 /* ------------------------------------------------------------------ */
 
@@ -233,6 +267,22 @@ async function resolveSupabaseUser(id: string): Promise<AuthUser | null> {
     personalizationEnabled: p.personalization_enabled as boolean,
     accountStatus: p.account_status as "active" | "suspended",
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Onboarding completion — persisted server-side in Supabase mode so the  */
+/* flag survives across devices (RLS allows updating your own profile).  */
+/* ------------------------------------------------------------------ */
+
+export async function completeOnboarding(userId: string): Promise<void> {
+  if (supabase) {
+    await supabase
+      .from("profiles")
+      .update({ onboarding_completed: true })
+      .eq("id", userId);
+    return;
+  }
+  await local!.updateProfile(userId, { onboardingCompleted: true });
 }
 
 /* ------------------------------------------------------------------ */

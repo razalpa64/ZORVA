@@ -1,14 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
-  Play,
-  Star,
-  TrendingUp,
-  Sparkles,
-  Compass,
+  ArrowRight,
+  Asterisk,
   BookOpen,
-  ChevronRight,
-  Clock,
+  Play,
 } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import {
@@ -24,30 +20,37 @@ import {
   trackActivity,
 } from "../lib/data";
 import type { GenreDef, TitleDef } from "../lib/store";
+import Marquee from "../components/Marquee";
+import Reveal from "../components/Reveal";
+import OpenLocalButton from "../components/OpenLocalButton";
 
 interface SectionProps {
-  title: string;
-  icon?: React.ReactNode;
+  index: number;
+  title: React.ReactNode;
+  serif?: string;
   onMore?: () => void;
   children: React.ReactNode;
 }
 
-function Section({ title, icon, onMore, children }: SectionProps) {
+function Section({ index, title, serif, onMore, children }: SectionProps) {
   return (
-    <section className="home-section">
-      <div className="home-section-head">
-        <h2 className="home-section-title">
-          {icon && <span className="home-section-icon">{icon}</span>}
-          {title}
-        </h2>
-        {onMore && (
-          <button className="home-more" onClick={onMore}>
-            View all <ChevronRight size={14} />
-          </button>
-        )}
-      </div>
-      <div className="home-row">{children}</div>
-    </section>
+    <Reveal>
+      <section className="home-section">
+        <div className="home-section-head">
+          <h2 className="home-section-title">
+            <span className="sec-index">({String(index).padStart(2, "0")})</span>
+            {title}
+            {serif && <span className="sec-serif">{serif}</span>}
+          </h2>
+          {onMore && (
+            <button className="home-more" onClick={onMore}>
+              There’s more <ArrowRight size={14} />
+            </button>
+          )}
+        </div>
+        {children}
+      </section>
+    </Reveal>
   );
 }
 
@@ -83,8 +86,16 @@ export default function Home() {
     [catalog]
   );
 
+  const featured = useMemo(
+    () =>
+      publishedTitles.find((t) => t.featured) ||
+      recommended[0]?.title ||
+      publishedTitles[0],
+    [publishedTitles, recommended]
+  );
+
   const recentAdded = useMemo(
-    () => [...publishedTitles].sort((a, b) => Number(b.featured) - Number(a.featured)).slice(0, 6),
+    () => [...publishedTitles].sort((a, b) => Number(b.featured) - Number(a.featured)).slice(0, 8),
     [publishedTitles]
   );
 
@@ -100,11 +111,18 @@ export default function Home() {
   const [exploreGenres, setExploreGenres] = useState<GenreDef[]>([]);
   useEffect(() => {
     if (!user || !catalog) return;
-    if (!user.personalizationEnabled) { setTopGenres([]); setExploreGenres([]); return; }
+    if (!user.personalizationEnabled) {
+      setTopGenres([]);
+      setExploreGenres([]);
+      return;
+    }
     Promise.all([
       getTopGenres(user.id, catalog, 4),
       getExploreGenres(user.id, catalog, 3),
-    ]).then(([t, e]) => { setTopGenres(t); setExploreGenres(e); });
+    ]).then(([t, e]) => {
+      setTopGenres(t);
+      setExploreGenres(e);
+    });
   }, [user, catalog]);
 
   const continueList = useMemo(() => {
@@ -132,174 +150,367 @@ export default function Home() {
     if (t) openTitle(t);
   };
 
-  if (!catalog) return <div className="page-loading">Loading your shelf…</div>;
+  if (!catalog) return <div className="page-loading">Opening your shelf</div>;
 
   const favTitles = catalog.titles.filter((t) => favorites.includes(t.id));
+  const issueCount = catalog.issues.filter((i) => i.status === "published").length;
+  const heroSecond =
+    publishedTitles.find((t) => t.id !== featured?.id) || featured;
+
+  // Section numbering counts only sections that actually render.
+  let sec = 0;
+  const nextSec = () => ++sec;
 
   return (
-    <div className="home-page">
-      {/* Hero / featured */}
-      <div className="home-hero">
-        <div className="home-hero-text">
-          <span className="home-eyebrow">
-            <Sparkles size={14} /> {user ? "Welcome back" : "Folio"}
-          </span>
-          <h1 className="display home-hero-title">
-            {user?.displayName || user?.username || "Your comic library"}
-          </h1>
-          <p className="home-hero-sub">
-            {user
-              ? "Your shelf adapts to what you read."
-              : "A reading experience that feels like a real book."}
-          </p>
-          {user && continueList.length > 0 && (
-            <button
-              className="home-hero-cta"
-              onClick={() => continueList[0] && openTitleId(continueList[0].title!.id)}
-            >
-              <Play size={16} /> Continue reading
-            </button>
-          )}
-        </div>
-        <div className="home-hero-art">
-          {recommended[0]?.title && (
-            <button
-              className="home-hero-card"
-              onClick={() => openTitle(recommended[0].title)}
-            >
-              <CoverImage titleId={recommended[0].title.coverAssetId} name={recommended[0].title.name} />
-              <span className="home-hero-card-name display">
-                {recommended[0].title.name}
-              </span>
-            </button>
-          )}
+    <div>
+      <div className="home-page">
+        {/* ── Hero ─────────────────────────────────────────────── */}
+        <div className="home-hero">
+          <div>
+            <Reveal>
+              <div className="home-eyebrow-row">
+                <span className="sticker st-lemon" style={{ transform: "rotate(-3deg)" }}>
+                  <Asterisk size={13} strokeWidth={3} /> Comic reader
+                </span>
+                <span className="sticker st-cream" style={{ transform: "rotate(2deg)" }}>
+                  No funny business
+                </span>
+              </div>
+            </Reveal>
+            <Reveal delay={90}>
+              <h1 className="home-hero-title">
+                Read it
+                <br />
+                like a <span className="serif-it">book.</span>
+              </h1>
+            </Reveal>
+            <Reveal delay={170}>
+              <p className="home-hero-sub">
+                {user
+                  ? `Welcome back, ${user.displayName || user.username}. Your shelf keeps
+                     adapting to what you actually read — real page turns, synced progress.`
+                  : `ZORVA is a reading room for comics: a real physical-book page-turn
+                     engine, your own PDF / CBZ / CBR files, and a library that grows
+                     one real story at a time.`}
+              </p>
+            </Reveal>
+            <Reveal delay={240}>
+              <div className="home-hero-actions">
+                {user && continueList[0] ? (
+                  <button
+                    className="btn-pill"
+                    onClick={() => openTitleId(continueList[0].title!.id)}
+                  >
+                    <Play size={16} /> Continue reading
+                  </button>
+                ) : user ? (
+                  <Link to="/library" className="btn-pill">
+                    <BookOpen size={16} /> Browse the library
+                  </Link>
+                ) : (
+                  <Link to="/register" className="btn-pill">
+                    Create your shelf <ArrowRight size={16} />
+                  </Link>
+                )}
+                <OpenLocalButton className="btn-pill ghost" label="Open a comic file" />
+              </div>
+              <p className="home-hero-note">
+                PDF · CBZ · CBR — opens in your browser, uploads nothing
+              </p>
+            </Reveal>
+          </div>
+
+          <Reveal delay={180}>
+            <div className="home-hero-art" aria-hidden={!featured}>
+              {featured ? (
+                <>
+                  <button
+                    className="hero-tile hero-tile-main"
+                    onClick={() => openTitle(featured)}
+                    aria-label={`Open ${featured.name}`}
+                  >
+                    <CoverImage titleId={featured.coverAssetId} name={featured.name} large />
+                  </button>
+                  {heroSecond && (
+                    <button
+                      className="hero-tile hero-tile-second"
+                      onClick={() => openTitle(heroSecond)}
+                      aria-label={`Open ${heroSecond.name}`}
+                    >
+                      <CoverImage titleId={heroSecond.coverAssetId} name={heroSecond.name} />
+                    </button>
+                  )}
+                </>
+              ) : (
+                <div className="hero-tile hero-tile-blank">
+                  <span className="blank-cap">Your shelf here</span>
+                  <span className="blank-z">
+                    ZORVA
+                    <br />✳
+                  </span>
+                  <span className="blank-cap">Est. with your first comic</span>
+                </div>
+              )}
+              <span className="sticker st-orange hero-sticker s1">Real page turns</span>
+              <span className="sticker st-sky hero-sticker s2">Progress synced</span>
+              <span className="sticker st-rose hero-sticker s3">PDF · CBZ · CBR</span>
+            </div>
+          </Reveal>
         </div>
       </div>
 
-      {/* Continue Reading */}
-      {user && continueList.length > 0 && (
-        <Section title="Continue Reading" icon={<Clock size={16} />}>
-          {continueList.map(({ title, page }) => (
-            <TitleCard
-              key={title!.id}
-              title={title!}
-              progress={Math.min(1, page / 32)}
-              onOpen={() => openTitle(title!)}
-            />
-          ))}
+      <Marquee
+        items={[
+          "Read it like a book",
+          "Good looks included",
+          "No funny business",
+          "Every page earns its turn",
+        ]}
+        ariaLabel="ZORVA — read it like a book, good looks included"
+      />
+
+      <div className="home-page">
+        {/* ── Real counts ──────────────────────────────────────── */}
+        <Reveal>
+          <div className="home-stats" style={{ marginTop: 44 }}>
+            <div className="home-stat">
+              <span className="home-stat-num">
+                {publishedTitles.length}
+                <em>.</em>
+              </span>
+              <span className="home-stat-cap">Published titles</span>
+            </div>
+            <div className="home-stat">
+              <span className="home-stat-num">
+                {issueCount}
+                <em>.</em>
+              </span>
+              <span className="home-stat-cap">Issues to read</span>
+            </div>
+            <div className="home-stat">
+              <span className="home-stat-num">
+                {catalog.genres.length}
+                <em>.</em>
+              </span>
+              <span className="home-stat-cap">Genres on the shelf</span>
+            </div>
+            <div className="home-stat">
+              <span className="home-stat-num">
+                {favorites.length}
+                <em>.</em>
+              </span>
+              <span className="home-stat-cap">In your collection</span>
+            </div>
+          </div>
+        </Reveal>
+
+        {/* ── Empty shelf (honest state) ───────────────────────── */}
+        {publishedTitles.length === 0 && (
+          <Reveal>
+            <div className="shelf-empty" style={{ marginTop: 8 }}>
+              <span className="sticker st-sky" style={{ transform: "rotate(-2deg)" }}>
+                The plot thickens
+              </span>
+              <h2>
+                The shelf is empty<span className="serif-it">. For now.</span>
+              </h2>
+              <p>
+                No stories have been published here yet — and ZORVA won’t pretend
+                otherwise. Open one of your own comics below, or check back when
+                new issues land.
+              </p>
+              <OpenLocalButton label="Open your first comic" />
+            </div>
+          </Reveal>
+        )}
+
+        {/* ── Personal rails ───────────────────────────────────── */}
+        {user && continueList.length > 0 && (
+          <Section index={nextSec()} title="Continue reading" serif="pick up where you left off">
+            <div className="home-row">
+              {continueList.map(({ title, page }) => (
+                <TitleCard
+                  key={title!.id}
+                  title={title!}
+                  progress={Math.min(1, page / 32)}
+                  onOpen={() => openTitle(title!)}
+                />
+              ))}
+            </div>
+          </Section>
+        )}
+
+        {user && user.personalizationEnabled && recommended.length > 0 && (
+          <Section index={nextSec()} title="Recommended for you" serif="based on real reading">
+            <div className="home-row">
+              {recommended.map(({ title, reason }) => (
+                <TitleCard key={title.id} title={title} reason={reason} onOpen={() => openTitle(title)} />
+              ))}
+            </div>
+          </Section>
+        )}
+
+        {user && related.length > 0 && (
+          <Section index={nextSec()} title="Because you read…" serif="more like that">
+            <div className="home-row">
+              {related.map((title) => (
+                <TitleCard key={title.id} title={title} onOpen={() => openTitle(title)} />
+              ))}
+            </div>
+          </Section>
+        )}
+
+        {/* ── Catalog rails ────────────────────────────────────── */}
+        {publishedTitles.length > 0 && (
+          <Section
+            index={nextSec()}
+            title="Recently added"
+            serif="fresh off the press"
+            onMore={() => navigate("/library")}
+          >
+            <div className="home-row">
+              {recentAdded.map((title) => (
+                <TitleCard key={title.id} title={title} onOpen={() => openTitle(title)} />
+              ))}
+            </div>
+          </Section>
+        )}
+
+        {user && favTitles.length > 0 && (
+          <Section index={nextSec()} title="Your collection" serif="the keepers">
+            <div className="home-row">
+              {favTitles.map((title) => (
+                <TitleCard key={title.id} title={title} onOpen={() => openTitle(title)} />
+              ))}
+            </div>
+          </Section>
+        )}
+
+        {/* ── Genres ───────────────────────────────────────────── */}
+        <Section index={nextSec()} title="Browse by craving" serif="pick a genre" onMore={() => navigate("/library")}>
+          <Reveal>
+            <div className="genre-strip">
+              {(user && topGenres.length > 0
+                ? topGenres
+                : catalog.genres
+              ).map((g) => (
+                <GenreCard
+                  key={g.id}
+                  name={g.name}
+                  count={publishedTitles.filter((t) => t.genreIds.includes(g.id)).length}
+                  onOpen={() => navigate(`/genre/${g.id}`)}
+                />
+              ))}
+            </div>
+          </Reveal>
         </Section>
-      )}
 
-      {/* Recommended For You */}
-      {user && user.personalizationEnabled && recommended.length > 0 && (
-        <Section title="Recommended For You" icon={<Sparkles size={16} />}>
-          {recommended.map(({ title, reason }) => (
-            <TitleCard key={title.id} title={title} reason={reason} onOpen={() => openTitle(title)} />
-          ))}
+        {user && user.personalizationEnabled && exploreGenres.length > 0 && (
+          <Section index={nextSec()} title="Something new" serif="step outside your loop">
+            <div className="genre-strip">
+              {exploreGenres.map((g) => (
+                <GenreCard
+                  key={g.id}
+                  name={g.name}
+                  count={publishedTitles.filter((t) => t.genreIds.includes(g.id)).length}
+                  onOpen={() => navigate(`/genre/${g.id}`)}
+                />
+              ))}
+            </div>
+          </Section>
+        )}
+
+        {/* ── How it works ─────────────────────────────────────── */}
+        <Section index={nextSec()} title="How ZORVA works" serif="three steps, zero fuss">
+          <div className="steps">
+            <div className="step-card">
+              <span className="step-num">01</span>
+              <h3>Open a file</h3>
+              <p>
+                Drop in a PDF, CBZ or CBR from your device — it opens right in
+                the browser. Library issues stream from secure storage the
+                same way.
+              </p>
+            </div>
+            <div className="step-card">
+              <span className="step-num">02</span>
+              <h3>Turn real pages</h3>
+              <p>
+                A curved-spine book with artwork on both sides of every turn.
+                Drag, tap, swipe or use the keyboard — left-to-right or
+                right-to-left.
+              </p>
+            </div>
+            <div className="step-card">
+              <span className="step-num">03</span>
+              <h3>Shelf remembers</h3>
+              <p>
+                Progress, bookmarks and preferences sync to your account, so
+                the story is waiting exactly where you left it — on any device.
+              </p>
+            </div>
+          </div>
         </Section>
-      )}
 
-      {/* Because You Read */}
-      {user && related.length > 0 && (
-        <Section title="Because You Read…" icon={<BookOpen size={16} />}>
-          {related.map((title) => (
-            <TitleCard key={title.id} title={title} onOpen={() => openTitle(title)} />
-          ))}
-        </Section>
-      )}
-
-      {/* Your Favorite Genres */}
-      {user && topGenres.length > 0 && (
-        <Section title="Your Favorite Genres" icon={<Star size={16} />}>
-          {topGenres.map((g) => {
-            const titles = publishedTitles.filter((t) => t.genreIds.includes(g.id));
-            return (
-              <GenreCard
-                key={g.id}
-                name={g.name}
-                count={titles.length}
-                onOpen={() => navigate(`/genre/${g.id}`)}
-              />
-            );
-          })}
-        </Section>
-      )}
-
-      {/* Recently Added */}
-      <Section title="Recently Added">
-        {recentAdded.map((title) => (
-          <TitleCard key={title.id} title={title} onOpen={() => openTitle(title)} />
-        ))}
-      </Section>
-
-      {/* Trending — real activity, not fabricated */}
-      {user && (
-        <Section title="Trending" icon={<TrendingUp size={16} />}>
-          {[...publishedTitles]
-            .sort((a, b) => {
-              const aHits = history.filter((h) => h.titleId === a.id).length;
-              const bHits = history.filter((h) => h.titleId === b.id).length;
-              return bHits - aHits || Number(b.featured) - Number(a.featured);
-            })
-            .slice(0, 6)
-            .map((title) => (
-              <TitleCard key={title.id} title={title} onOpen={() => openTitle(title)} />
-            ))}
-        </Section>
-      )}
-
-      {/* Explore Something New */}
-      {user && user.personalizationEnabled && exploreGenres.length > 0 && (
-        <Section title="Explore Something New" icon={<Compass size={16} />}>
-          {exploreGenres.map((g) => (
-            <GenreCard
-              key={g.id}
-              name={g.name}
-              count={publishedTitles.filter((t) => t.genreIds.includes(g.id)).length}
-              onOpen={() => navigate(`/genre/${g.id}`)}
-            />
-          ))}
-        </Section>
-      )}
-
-      {/* Your Collection / Favorites */}
-      {user && favTitles.length > 0 && (
-        <Section title="Your Collection" icon={<Star size={16} />}>
-          {favTitles.map((title) => (
-            <TitleCard key={title.id} title={title} onOpen={() => openTitle(title)} />
-          ))}
-        </Section>
-      )}
-
-      {/* Browse all */}
-      <Section title="Browse all" icon={<BookOpen size={16} />} onMore={() => navigate("/library")}>
-        {publishedTitles.map((title) => (
-          <TitleCard key={title.id} title={title} onOpen={() => openTitle(title)} />
-        ))}
-      </Section>
-
-      <footer className="home-foot">
-        <Link to="/library" className="home-foot-link">Full library</Link>
-        <span className="home-foot-sep">·</span>
-        <Link to={user ? "/dashboard" : "/login"} className="home-foot-link">
-          {user ? "Account" : "Sign in"}
-        </Link>
-      </footer>
+        {/* ── Manifesto ────────────────────────────────────────── */}
+        <Reveal className="on-dark">
+          <div className="manifesto">
+            <Asterisk className="m-star" size={220} strokeWidth={1.4} />
+            <h2>
+              Good looks.
+              <br />
+              <span className="serif-it" style={{ fontSize: "1.12em" }}>Real</span> page turns.
+            </h2>
+            <p>
+              ZORVA treats reading like the physical thing it is — weight,
+              shadow, spine and all — without the dust. Make an account and
+              your shelf starts learning what you love.
+            </p>
+            {user ? (
+              <Link to="/library" className="btn-pill on-accent">
+                Back to the shelves <ArrowRight size={16} />
+              </Link>
+            ) : (
+              <Link to="/register" className="btn-pill on-accent">
+                Start reading free <ArrowRight size={16} />
+              </Link>
+            )}
+          </div>
+        </Reveal>
+      </div>
     </div>
   );
 }
 
-/* ---------------- Cover image (placeholder gradient; real covers from storage) ---------------- */
+/* ---------------- Cover image ---------------- */
 
-export function CoverImage({ titleId, name, large, small }: { titleId: string | null; name: string; large?: boolean; small?: boolean }) {
-  // Real covers resolve from cover_assets storage. Until uploaded, we render
-  // a deterministic warm gradient so the UI never shows a broken image.
+export function CoverImage({
+  titleId,
+  name,
+  large,
+  small,
+}: {
+  titleId: string | null;
+  name: string;
+  large?: boolean;
+  small?: boolean;
+}) {
+  // Real covers resolve to a public https URL (see data.ts mapper).
+  // Anything else renders a designed placeholder with the real title —
+  // never a broken image, never someone else's artwork.
+  const isUrl = typeof titleId === "string" && /^https?:\/\//i.test(titleId);
   const hue = (titleId || name).split("").reduce((a, c) => a + c.charCodeAt(0), 0);
-  const c1 = `hsl(${(hue * 7) % 60 + 20}, 35%, 30%)`;
-  const c2 = `hsl(${(hue * 13) % 60 + 10}, 40%, 18%)`;
+  const c1 = `hsl(${(hue * 7) % 60 + 18}, 42%, 34%)`;
+  const c2 = `hsl(${(hue * 13) % 60 + 8}, 46%, 20%)`;
   return (
-    <div className={`cover-art ${large ? "large" : ""} ${small ? "small" : ""}`} style={{ background: `linear-gradient(145deg, ${c1}, ${c2})` }}>
-      <span className="cover-art-label">{name}</span>
+    <div
+      className={`cover-art ${large ? "large" : ""} ${small ? "small" : ""}`}
+      style={{
+        background: isUrl ? "#171410" : `linear-gradient(150deg, ${c1}, ${c2})`,
+      }}
+    >
+      {isUrl && <img src={titleId} alt="" loading="lazy" />}
+      {!isUrl && <span className="cover-art-label">{name}</span>}
     </div>
   );
 }
@@ -321,7 +532,10 @@ export function TitleCard({
         <CoverImage titleId={title.coverAssetId} name={title.name} />
         {progress !== undefined && (
           <span className="title-card-progress">
-            <span className="title-card-progress-fill" style={{ width: `${Math.round(progress * 100)}%` }} />
+            <span
+              className="title-card-progress-fill"
+              style={{ width: `${Math.round(progress * 100)}%` }}
+            />
           </span>
         )}
       </div>
@@ -329,7 +543,7 @@ export function TitleCard({
         <span className="title-card-name">{title.name}</span>
         {reason && <span className="title-card-reason">{reason}</span>}
         <span className="title-card-read">
-          <Play size={12} /> Read
+          <Play size={11} /> Open
         </span>
       </div>
     </button>
@@ -348,7 +562,9 @@ export function GenreCard({
   return (
     <button className="genre-card" onClick={onOpen}>
       <span className="genre-card-name">{name}</span>
-      <span className="genre-card-count">{count} title{count === 1 ? "" : "s"}</span>
+      <span className="genre-card-count">
+        {count} title{count === 1 ? "" : "s"}
+      </span>
     </button>
   );
 }

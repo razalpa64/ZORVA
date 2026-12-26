@@ -149,13 +149,30 @@ const horror = interests.find((i) => i.genreId === "gen-horror");
 ok("completion gives stronger signal than brief open", scifi.score > horror.score);
 
 // ---- Test 10: recommendations exclude completed/favorited, adapt by interest ----
-const catalog = defaultCatalog();
+// Test-only fixture: the shipped catalog is intentionally EMPTY (no fake
+// content), so recommendations are verified against a local fixture built
+// here — it never reaches the app bundle.
+const mkTitle = (id, slug, name, franchiseId, genreIds) => ({
+  id, slug, name, description: "", synopsis: "", franchiseId,
+  primaryPublisherId: null, coverAssetId: null, status: "published",
+  featured: false, genreIds,
+});
+const catalog = {
+  ...defaultCatalog(),
+  franchises: [{ id: "fr-test", name: "Test Franchise" }],
+  titles: [
+    mkTitle("tit-alpha", "alpha", "Alpha", "fr-test", ["gen-superhero", "gen-scifi"]),
+    mkTitle("tit-beta", "beta", "Beta", "fr-test", ["gen-scifi", "gen-fantasy"]),
+    mkTitle("tit-gamma", "gamma", "Gamma", null, ["gen-scifi"]),
+    mkTitle("tit-delta", "delta", "Delta", null, ["gen-horror"]),
+  ],
+};
 const { getRecommendations, getRelatedTitles, getTopGenres, setGenrePrefs } = mod;
-// Mark Secret Wars as completed by favoriting it.
-await local.setFavorites(reg1.user.id, ["tit-secret-wars"]);
+// Mark Alpha as completed by favoriting it.
+await local.setFavorites(reg1.user.id, ["tit-alpha"]);
 const recs = await getRecommendations(reg1.user.id, catalog, 10);
 ok("recommendations returned", recs.length > 0);
-ok("completed/favorited title excluded from recs", !recs.some((r) => r.title.id === "tit-secret-wars"));
+ok("completed/favorited title excluded from recs", !recs.some((r) => r.title.id === "tit-alpha"));
 // Completed scifi should push scifi-genre titles up.
 ok("recommendations are interest-ordered (not random)", recs.length >= 2);
 
@@ -165,10 +182,10 @@ const top = await getTopGenres(reg1.user.id, catalog, 5);
 ok("explicit genre pref appears in top genres", top.some((g) => g.id === "gen-horror"));
 
 // ---- Test 12: related titles use franchise affinity ----
-const related = getRelatedTitles(catalog, ["tit-secret-wars"], 5);
+const related = getRelatedTitles(catalog, ["tit-alpha"], 5);
 ok("related titles returned for a read title", related.length > 0);
-ok("related excludes the already-read title", !related.some((t) => t.id === "tit-secret-wars"));
-ok("related includes same-franchise titles", related.some((t) => t.franchiseId === "fr-marvel"));
+ok("related excludes the already-read title", !related.some((t) => t.id === "tit-alpha"));
+ok("related includes same-franchise titles", related.some((t) => t.franchiseId === "fr-test"));
 
 // ---- Test 13: clearing history / resetting interests works ----
 await local.setHistory(reg1.user.id, []);

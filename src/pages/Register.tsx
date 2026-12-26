@@ -1,16 +1,17 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { ArrowRight, Check } from "lucide-react";
+import { ArrowRight, MailCheck } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import {
   validateEmail,
   validatePassword,
   validateUsername,
 } from "../lib/auth";
+import AuthVisual from "../components/AuthVisual";
 
 /**
- * Registration for ordinary users only. Generic auth errors prevent
- * account enumeration — we never reveal whether an email/username exists.
+ * Registration for ordinary readers. Generic auth errors prevent account
+ * enumeration — we never reveal whether an email/username already exists.
  */
 export default function Register() {
   const { signUp } = useAuth();
@@ -21,12 +22,12 @@ export default function Register() {
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    // Local validation with specific feedback (safe — not enumeration).
     const uErr = validateUsername(username.trim());
     if (uErr) return setError(uErr);
     const eErr = validateEmail(email.trim());
@@ -39,11 +40,14 @@ export default function Register() {
     const res = await signUp(username.trim(), email.trim(), password);
     setBusy(false);
     if (!res.ok) {
-      // Generic — do not distinguish "taken" from any other failure.
       setError(res.error || "Could not create the account. Try again.");
       return;
     }
-    // New users go through onboarding (genre selection) next.
+    if (res.pendingVerification) {
+      // Supabase email confirmation is on: no session exists yet.
+      setPending(true);
+      return;
+    }
     navigate("/onboarding");
   };
 
@@ -51,98 +55,139 @@ export default function Register() {
 
   return (
     <div className="auth-shell">
-      <div className="auth-visual">
-        <img src="/login-hero.jpg" alt="" className="auth-hero" />
-        <div className="auth-visual-grain" />
-        <div className="auth-brand">
-          <span className="auth-brand-mark">Folio</span>
-        </div>
-        <blockquote className="auth-quote">
-          “Build a shelf that learns what you love to read.”
-        </blockquote>
-      </div>
+      <AuthVisual
+        title={
+          <>
+            Join
+            <br />
+            Zorva<span className="serif-it">.</span>
+          </>
+        }
+        quote={
+          <>
+            “Build a shelf that{" "}
+            <span className="serif-it">learns what you love</span> to read.”
+          </>
+        }
+        sticker="Your first shelf is free"
+      />
 
       <div className="auth-panel">
         <div className="auth-form-wrap">
-          <div className="auth-head">
-            <h1 className="display">Create your account</h1>
-            <p className="auth-sub">Join Folio to build your personal library.</p>
-          </div>
+          {pending ? (
+            <>
+              <div className="auth-head">
+                <span className="sticker st-sky" style={{ transform: "rotate(-2deg)", marginBottom: 18 }}>
+                  <MailCheck size={13} /> Almost there
+                </span>
+                <h1>
+                  Check your inbox<span style={{ color: "var(--accent)" }}>✳</span>
+                </h1>
+                <p className="auth-sub">
+                  We sent a confirmation link to <strong>{email}</strong>. Click it
+                  to activate your account, then sign in with your username and
+                  password.
+                </p>
+              </div>
+              <Link to="/login" className="btn-pill" style={{ width: "100%" }}>
+                Go to sign in <ArrowRight size={16} />
+              </Link>
+            </>
+          ) : (
+            <>
+              <div className="auth-head">
+                <h1>
+                  Create account<span style={{ color: "var(--accent)" }}>.</span>
+                </h1>
+                <p className="auth-sub">
+                  Join ZORVA to build your personal library and sync your
+                  reading across devices.
+                </p>
+              </div>
 
-          <form onSubmit={submit} className="auth-form" noValidate>
-            <label className="field">
-              <span className="field-label">Username</span>
-              <input
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="Choose a username"
-                autoComplete="username"
-                required
-              />
-            </label>
+              <form onSubmit={submit} className="auth-form" noValidate>
+                <label className="field">
+                  <span className="field-label">Username</span>
+                  <input
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="Choose a username"
+                    autoComplete="username"
+                    required
+                  />
+                </label>
 
-            <label className="field">
-              <span className="field-label">Email</span>
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
-                autoComplete="email"
-                required
-              />
-            </label>
+                <label className="field">
+                  <span className="field-label">Email</span>
+                  <input
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    autoComplete="email"
+                    required
+                  />
+                </label>
 
-            <label className="field">
-              <span className="field-label">Password</span>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="At least 8 characters"
-                autoComplete="new-password"
-                required
-              />
-              {password && (
-                <div className="pw-strength">
-                  <div className="pw-bar">
-                    <div
-                      className={`pw-bar-fill s${pwStrength.level}`}
-                      style={{ width: `${pwStrength.pct}%` }}
-                    />
+                <label className="field">
+                  <span className="field-label">Password</span>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="At least 8 characters, with a number"
+                    autoComplete="new-password"
+                    required
+                  />
+                  {password && (
+                    <div className="pw-strength">
+                      <div className="pw-bar">
+                        <div
+                          className={`pw-bar-fill s${pwStrength.level}`}
+                          style={{ width: `${pwStrength.pct}%` }}
+                        />
+                      </div>
+                      <span className="pw-label">{pwStrength.label}</span>
+                    </div>
+                  )}
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Confirm password</span>
+                  <input
+                    type="password"
+                    value={confirm}
+                    onChange={(e) => setConfirm(e.target.value)}
+                    placeholder="Re-enter your password"
+                    autoComplete="new-password"
+                    required
+                  />
+                </label>
+
+                {error && (
+                  <div className="auth-error" role="alert">
+                    {error}
                   </div>
-                  <span className="pw-label">{pwStrength.label}</span>
-                </div>
-              )}
-            </label>
+                )}
 
-            <label className="field">
-              <span className="field-label">Confirm password</span>
-              <input
-                type="password"
-                value={confirm}
-                onChange={(e) => setConfirm(e.target.value)}
-                placeholder="Re-enter your password"
-                autoComplete="new-password"
-                required
-              />
-            </label>
+                <button type="submit" className="auth-submit" disabled={busy}>
+                  {busy ? "Creating account…" : "Create account"}
+                  {!busy && <ArrowRight size={17} />}
+                </button>
+              </form>
 
-            {error && <div className="auth-error">{error}</div>}
-
-            <button type="submit" className="auth-submit" disabled={busy}>
-              {busy ? "Creating account…" : "Create account"}
-              {!busy && <ArrowRight size={17} />}
-            </button>
-          </form>
-
-          <p className="auth-foot">
-            Already have an account?{" "}
-            <Link to="/login" className="auth-link">
-              Sign in
-            </Link>
-          </p>
+              <p className="auth-foot">
+                Already have an account?{" "}
+                <Link to="/login" className="auth-link">
+                  Sign in
+                </Link>
+              </p>
+              <p className="auth-fineprint">
+                Passwords are hashed by Supabase Auth · Never stored in the app database
+              </p>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -163,5 +208,3 @@ function passwordStrength(p: string): {
   const labels = ["", "Weak", "Fair", "Strong"];
   return { level, pct: (score / 4) * 100, label: labels[level] };
 }
-
-export { Check };

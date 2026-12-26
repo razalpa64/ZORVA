@@ -1,12 +1,13 @@
-import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import { supabase, isSupabaseConfigured } from "./supabase";
 
 /**
  * Data-layer abstraction.
  *
- * Production: set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY (and the
- * service-role key is used ONLY in a server-side backend, never in the
- * browser). When configured, this returns a real Supabase client and all
- * auth/catalog/preference/activity operations run against Postgres + RLS.
+ * Production: set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY (see
+ * `.env.example` and `src/lib/supabase.ts`). All auth/catalog/preference/
+ * activity operations then run against Postgres + Row Level Security. The
+ * secret (service-role) key is used ONLY in a server-side backend, never
+ * in the browser.
  *
  * Development / no-backend: when the env vars are absent, we fall back to a
  * fully-functional local IndexedDB store that implements the same surface,
@@ -14,19 +15,7 @@ import { createClient, SupabaseClient } from "@supabase/supabase-js";
  * admin UI all work against this abstraction identically.
  */
 
-const URL = import.meta.env.VITE_SUPABASE_URL as string | undefined;
-const KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
-
-export const isSupabaseConfigured = Boolean(URL && KEY);
-
-export const supabase: SupabaseClient | null = isSupabaseConfigured
-  ? createClient(URL!, KEY!, {
-      auth: {
-        persistSession: true,
-        autoRefreshToken: true,
-      },
-    })
-  : null;
+export { isSupabaseConfigured, supabase };
 
 /**
  * The local fallback store. Implements the subset of Supabase behavior the
@@ -326,6 +315,11 @@ export interface LocalCatalog {
 }
 
 export function defaultCatalog(): LocalCatalog {
+  // ZORVA ships with an EMPTY catalog on purpose — no fabricated titles,
+  // issues, publishers or franchises. Real content is added by an admin
+  // (Admin panel → Supabase) or read from a user's own local comic files.
+  // Only the functional genre taxonomy is defined here; it mirrors the
+  // seeded `genres` table in Supabase (sql/zorva-setup.sql).
   const g = (name: string, id: string): GenreDef => ({ id, name });
   const genres = [
     g("Superhero", "gen-superhero"),
@@ -338,313 +332,14 @@ export function defaultCatalog(): LocalCatalog {
     g("Manga", "gen-manga"),
     g("Independent Comics", "gen-indie"),
   ];
-  const publishers: PublisherDef[] = [
-    { id: "pub-marvel", name: "Marvel" },
-    { id: "pub-dc", name: "DC" },
-    { id: "pub-indie", name: "Independent Press" },
-  ];
-  const franchises: FranchiseDef[] = [
-    { id: "fr-marvel", name: "Marvel" },
-    { id: "fr-dc", name: "DC" },
-    { id: "fr-indie", name: "Independent" },
-  ];
-
-  const mkCover = (id: string, label: string): CoverAsset => ({
-    id,
-    storagePath: `covers/${id}.jpg`,
-    label,
-  } as CoverAsset & { label: string });
-
-  const covers = [
-    mkCover("cov-sw84", "Secret Wars 1984"),
-    mkCover("cov-sw15", "Secret Wars 2015"),
-    mkCover("cov-asm", "Amazing Spider-Man"),
-    mkCover("cov-ultimate-spidey", "Ultimate Spider-Man"),
-    mkCover("cov-xmen", "X-Men"),
-    mkCover("cov-batman", "Batman"),
-    mkCover("cov-superman", "Superman"),
-    mkCover("cov-jl", "Justice League"),
-  ];
-
-  const titles: TitleDef[] = [
-    {
-      id: "tit-secret-wars",
-      slug: "secret-wars",
-      name: "Secret Wars",
-      description:
-        "The foundational crossover event that reshaped the Marvel Universe.",
-      synopsis:
-        "A battle on Battleworld between the heroes and villains of a fractured reality sets the stage for a new Marvel Universe.",
-      franchiseId: "fr-marvel",
-      primaryPublisherId: "pub-marvel",
-      coverAssetId: "cov-sw15",
-      status: "published",
-      featured: true,
-      genreIds: ["gen-superhero", "gen-scifi"],
-    },
-    {
-      id: "tit-spider-man",
-      slug: "spider-man",
-      name: "Spider-Man",
-      description:
-        "The wall-crawler's defining stories across multiple publication runs.",
-      synopsis:
-        "Peter Parker balances heroism and personal life across the Amazing and Ultimate runs.",
-      franchiseId: "fr-marvel",
-      primaryPublisherId: "pub-marvel",
-      coverAssetId: "cov-asm",
-      status: "published",
-      featured: true,
-      genreIds: ["gen-superhero", "gen-action"],
-    },
-    {
-      id: "tit-x-men",
-      slug: "x-men",
-      name: "X-Men",
-      description:
-        "Mutants navigate a world that fears them, across landmark runs.",
-      synopsis:
-        "The X-Men confront prejudice, power, and existential threats across generations.",
-      franchiseId: "fr-marvel",
-      primaryPublisherId: "pub-marvel",
-      coverAssetId: "cov-xmen",
-      status: "published",
-      featured: false,
-      genreIds: ["gen-superhero", "gen-scifi", "gen-fantasy"],
-    },
-    {
-      id: "tit-batman",
-      slug: "batman",
-      name: "Batman",
-      description:
-        "The Dark Knight's noir-inflected saga in Gotham City.",
-      synopsis:
-        "Bruce Wayne's war on crime in the darkest corner of the DC Universe.",
-      franchiseId: "fr-dc",
-      primaryPublisherId: "pub-dc",
-      coverAssetId: "cov-batman",
-      status: "published",
-      featured: true,
-      genreIds: ["gen-superhero", "gen-mystery", "gen-action"],
-    },
-    {
-      id: "tit-superman",
-      slug: "superman",
-      name: "Superman",
-      description:
-        "The world's first superhero and the ideal of hope.",
-      synopsis:
-        "Clark Kent's journey from Smallville to the whole of the DC Universe.",
-      franchiseId: "fr-dc",
-      primaryPublisherId: "pub-dc",
-      coverAssetId: "cov-superman",
-      status: "published",
-      featured: false,
-      genreIds: ["gen-superhero", "gen-adventure"],
-    },
-    {
-      id: "tit-justice-league",
-      slug: "justice-league",
-      name: "Justice League",
-      description:
-        "DC's greatest heroes unite against world-ending threats.",
-      synopsis:
-        "Superman, Batman, Wonder Woman and allies face threats beyond any single hero.",
-      franchiseId: "fr-dc",
-      primaryPublisherId: "pub-dc",
-      coverAssetId: "cov-jl",
-      status: "published",
-      featured: false,
-      genreIds: ["gen-superhero", "gen-action", "gen-adventure"],
-    },
-  ];
-
-  const series: SeriesDef[] = [
-    {
-      id: "ser-sw84",
-      titleId: "tit-secret-wars",
-      name: "Secret Wars (1984)",
-      volumeNumber: null,
-      startYear: 1984,
-      endYear: 1985,
-      publisherId: "pub-marvel",
-      format: "limited",
-      description: "The original 12-issue event that birthed Battleworld.",
-      coverAssetId: "cov-sw84",
-      status: "published",
-      sortOrder: 0,
-    },
-    {
-      id: "ser-sw15",
-      titleId: "tit-secret-wars",
-      name: "Secret Wars (2015)",
-      volumeNumber: null,
-      startYear: 2015,
-      endYear: 2015,
-      publisherId: "pub-marvel",
-      format: "limited",
-      description: "The modern re-imagining that relaunched the Marvel Universe.",
-      coverAssetId: "cov-sw15",
-      status: "published",
-      sortOrder: 1,
-    },
-    {
-      id: "ser-asm",
-      titleId: "tit-spider-man",
-      name: "The Amazing Spider-Man",
-      volumeNumber: null,
-      startYear: 1963,
-      endYear: null,
-      publisherId: "pub-marvel",
-      format: "ongoing",
-      description: "The seminal ongoing run of Spider-Man.",
-      coverAssetId: "cov-asm",
-      status: "published",
-      sortOrder: 0,
-    },
-    {
-      id: "ser-ultimate-spidey",
-      titleId: "tit-spider-man",
-      name: "Ultimate Spider-Man",
-      volumeNumber: null,
-      startYear: 2000,
-      endYear: 2009,
-      publisherId: "pub-marvel",
-      format: "ongoing",
-      description: "A grounded re-imagining of Spider-Man for a new century.",
-      coverAssetId: "cov-ultimate-spidey",
-      status: "published",
-      sortOrder: 1,
-    },
-    {
-      id: "ser-xmen",
-      titleId: "tit-x-men",
-      name: "X-Men (Classic)",
-      volumeNumber: null,
-      startYear: 1963,
-      endYear: null,
-      publisherId: "pub-marvel",
-      format: "ongoing",
-      description: "The foundational mutant saga.",
-      coverAssetId: "cov-xmen",
-      status: "published",
-      sortOrder: 0,
-    },
-    {
-      id: "ser-batman",
-      titleId: "tit-batman",
-      name: "Batman",
-      volumeNumber: null,
-      startYear: 1940,
-      endYear: null,
-      publisherId: "pub-dc",
-      format: "ongoing",
-      description: "The core Batman ongoing.",
-      coverAssetId: "cov-batman",
-      status: "published",
-      sortOrder: 0,
-    },
-    {
-      id: "ser-superman",
-      titleId: "tit-superman",
-      name: "Superman",
-      volumeNumber: null,
-      startYear: 1938,
-      endYear: null,
-      publisherId: "pub-dc",
-      format: "ongoing",
-      description: "The core Superman ongoing.",
-      coverAssetId: "cov-superman",
-      status: "published",
-      sortOrder: 0,
-    },
-    {
-      id: "ser-jl",
-      titleId: "tit-justice-league",
-      name: "Justice League",
-      volumeNumber: null,
-      startYear: 1960,
-      endYear: null,
-      publisherId: "pub-dc",
-      format: "ongoing",
-      description: "The flagship team-up title.",
-      coverAssetId: "cov-jl",
-      status: "published",
-      sortOrder: 0,
-    },
-  ];
-
-  const mkIssue = (
-    id: string,
-    seriesId: string,
-    n: string,
-    title: string,
-    order: number,
-    date: string,
-    creators: string[],
-    genreIds: string[],
-    fileId: string
-  ): IssueDef => ({
-    id,
-    seriesId,
-    issueNumber: n,
-    issueTitle: title,
-    publicationDate: date,
-    displayOrder: order,
-    description: `${title}`,
-    pageCount: 32,
-    coverAssetId: covers[order % covers.length]?.id || null,
-    status: "published",
-    genreIds,
-    creatorNames: creators,
-    fileAsset: {
-      id: `file-${id}`,
-      externalFileId: fileId,
-      originalFilename: `${seriesId}-${n}.pdf`,
-      mimeType: "application/pdf",
-    },
-  });
-
-  const issues: IssueDef[] = [];
-  const pushRun = (
-    seriesId: string,
-    count: number,
-    titlePrefix: string,
-    creators: string[],
-    genreIds: string[]
-  ) => {
-    for (let i = 1; i <= count; i++) {
-      issues.push(
-        mkIssue(
-          `iss-${seriesId}-${i}`,
-          seriesId,
-          String(i),
-          `${titlePrefix} #${i}`,
-          i - 1,
-          `1984-0${i}-01`,
-          creators,
-          genreIds,
-          `drive-${seriesId}-${i}`
-        )
-      );
-    }
-  };
-  pushRun("ser-sw84", 3, "Secret Wars", ["Jim Shooter", "Mike Zeck"], ["gen-superhero", "gen-scifi"]);
-  pushRun("ser-sw15", 3, "Secret Wars", ["Jonathan Hickman", "Esad Ribic"], ["gen-superhero", "gen-scifi"]);
-  pushRun("ser-asm", 3, "The Amazing Spider-Man", ["Stan Lee", "Steve Ditko"], ["gen-superhero", "gen-action"]);
-  pushRun("ser-ultimate-spidey", 3, "Ultimate Spider-Man", ["Brian Michael Bendis", "Mark Bagley"], ["gen-superhero", "gen-action"]);
-  pushRun("ser-xmen", 3, "X-Men", ["Chris Claremont", "John Byrne"], ["gen-superhero", "gen-scifi", "gen-fantasy"]);
-  pushRun("ser-batman", 3, "Batman", ["Frank Miller", "David Mazzucchelli"], ["gen-superhero", "gen-mystery", "gen-action"]);
-  pushRun("ser-superman", 3, "Superman", ["Grant Morrison", "Rafael Albuquerque"], ["gen-superhero", "gen-adventure"]);
-  pushRun("ser-jl", 3, "Justice League", ["Geoff Johns", "Jim Lee"], ["gen-superhero", "gen-action", "gen-adventure"]);
 
   return {
     genres,
-    publishers,
-    franchises,
-    coverAssets: covers,
-    titles,
-    series,
-    issues,
+    publishers: [],
+    franchises: [],
+    coverAssets: [],
+    titles: [],
+    series: [],
+    issues: [],
   };
 }

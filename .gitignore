@@ -1,0 +1,22 @@
+# Dependencies & build output
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Environment — NEVER commit real keys. Only .env.example (placeholders) is shared.
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Logs & OS files
+*.log
+.DS_Store
+.vercel
+
+# Local tooling artifacts
+.arena/
+
+# TypeScript incremental build
+tsconfig.tsbuildinfo

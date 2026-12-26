@@ -20,18 +20,18 @@ import Onboarding from "./pages/Onboarding";
 import Home from "./pages/Home";
 import TitleDetail from "./pages/TitleDetail";
 import CatalogReader from "./pages/CatalogReader";
+import LocalReader from "./pages/LocalReader";
 import Library, { GenrePage } from "./pages/Library";
 import Dashboard from "./pages/Dashboard";
 import Admin from "./pages/Admin";
 import Shell from "./components/Shell";
 import CookieConsent from "./components/CookieConsent";
 
-const CONSENT_KEY = "folio:consent";
+const CONSENT_KEY = "zorva:consent";
 
 /** Loads and persists preferences for the current user / guest. */
 function PreferenceSync({
   userId,
-  prefs,
 }: {
   userId: string | null;
   prefs: ReadingPreferences | undefined;
@@ -39,11 +39,10 @@ function PreferenceSync({
   useEffect(() => {
     // merge guest cookie prefs into account on login without clobbering
     if (userId) {
-      const cookie = readCookie("folio:prefs");
+      const cookie = readCookie("zorva:prefs") || readCookie("folio:prefs");
       if (cookie) {
         try {
           const guest = JSON.parse(cookie) as Partial<ReadingPreferences>;
-          // account prefs win where they exist; fill gaps from guest
           savePreferences(userId, guest);
         } catch {
           /* ignore */
@@ -51,7 +50,6 @@ function PreferenceSync({
       }
     }
   }, [userId]);
-  void prefs;
   return null;
 }
 
@@ -59,9 +57,8 @@ function PreferenceSync({
 function AdminRoute({ children }: { children: React.ReactNode }) {
   const { user, isAdmin, loading } = useAuth();
   const location = useLocation();
-  if (loading) return <div className="page-loading">Verifying access…</div>;
+  if (loading) return <div className="page-loading">Verifying access</div>;
   if (!user) return <Navigate to="/login" state={{ from: location }} replace />;
-  // The Admin component itself re-verifies the role server-side.
   if (!isAdmin) return <Navigate to="/" replace />;
   return <>{children}</>;
 }
@@ -69,9 +66,28 @@ function AdminRoute({ children }: { children: React.ReactNode }) {
 /** Route guard for account routes. */
 function AccountRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
-  if (loading) return <div className="page-loading">Loading…</div>;
+  if (loading) return <div className="page-loading">Loading</div>;
   if (!user) return <Navigate to="/login" replace />;
   return <>{children}</>;
+}
+
+/**
+ * Keyed route wrapper: every navigation re-mounts with a soft rise/fade
+ * so page changes feel like turning to a new spread. Scroll resets to top.
+ */
+function Routed({ children }: { children: React.ReactNode }) {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    document
+      .querySelector(".site-main")
+      ?.scrollTo({ top: 0, behavior: "auto" });
+    window.scrollTo({ top: 0 });
+  }, [pathname]);
+  return (
+    <div className="route-enter" key={pathname}>
+      {children}
+    </div>
+  );
 }
 
 function AppRoutes() {
@@ -81,22 +97,31 @@ function AppRoutes() {
   useEffect(() => {
     getPreferences(user?.id ?? null).then((p) => {
       setPrefs(p);
-      // persist any resolved prefs to the cookie for guest continuity
-      writeCookie("folio:prefs", JSON.stringify(p), 90);
+      writeCookie("zorva:prefs", JSON.stringify(p), 90);
     });
   }, [user]);
+
+  const loggedIn = Boolean(user) && !loading;
 
   return (
     <>
       <PreferenceSync userId={user?.id ?? null} prefs={prefs ?? undefined} />
       <Routes>
-        <Route path="/login" element={user && !loading ? <Navigate to="/" replace /> : <Login />} />
-        <Route path="/register" element={user && !loading ? <Navigate to="/" replace /> : <Register />} />
+        <Route
+          path="/login"
+          element={loggedIn ? <Navigate to="/" replace /> : <Login />}
+        />
+        <Route
+          path="/register"
+          element={loggedIn ? <Navigate to="/" replace /> : <Register />}
+        />
         <Route
           path="/onboarding"
           element={
             <AccountRoute>
-              <Onboarding />
+              <Routed>
+                <Onboarding />
+              </Routed>
             </AccountRoute>
           }
         />
@@ -120,13 +145,43 @@ function AppRoutes() {
           path="/"
           element={
             <Shell prefs={prefs}>
-              <Home />
+              <Routed>
+                <Home />
+              </Routed>
             </Shell>
           }
         />
-        <Route path="/library" element={<Shell prefs={prefs}><Library /></Shell>} />
-        <Route path="/genre/:genreId" element={<Shell prefs={prefs}><GenrePage /></Shell>} />
-        <Route path="/title/:slug" element={<Shell prefs={prefs}><TitleDetail /></Shell>} />
+        <Route
+          path="/library"
+          element={
+            <Shell prefs={prefs}>
+              <Routed>
+                <Library />
+              </Routed>
+            </Shell>
+          }
+        />
+        <Route
+          path="/genre/:genreId"
+          element={
+            <Shell prefs={prefs}>
+              <Routed>
+                <GenrePage />
+              </Routed>
+            </Shell>
+          }
+        />
+        <Route
+          path="/title/:slug"
+          element={
+            <Shell prefs={prefs}>
+              <Routed>
+                <TitleDetail />
+              </Routed>
+            </Shell>
+          }
+        />
+        <Route path="/read/local" element={<LocalReader />} />
         <Route path="/read/:issueId" element={<CatalogReader />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
@@ -144,3 +199,5 @@ export default function App() {
     </AuthProvider>
   );
 }
+
+export { CONSENT_KEY };
