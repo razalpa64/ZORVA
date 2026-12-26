@@ -37,7 +37,14 @@ export default function OpenLocalButton({
         throw new Error("ZORVA reads PDF, CBZ and CBR files — that one isn't any of those.");
       }
       const doc = await openComic(file, kind);
-      stashLocalComic(doc, file.name.replace(/\.[^.]+$/, ""));
+      stashLocalComic(
+        doc,
+        file.name
+          .replace(/\.[^.]+$/, "")
+          .replace(/[_]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+      );
       navigate("/read/local");
     } catch (e) {
       setError((e as Error).message || "Could not open that file.");

@@ -25,11 +25,19 @@ export class PageCache {
     if (cached) return Promise.resolve(cached);
     const inf = this.inflight.get(index);
     if (inf) return inf;
-    const p = this.doc.getPage(index).then((d) => {
-      this.map.set(index, d);
-      this.inflight.delete(index);
-      return d;
-    });
+    const p = this.doc.getPage(index).then(
+      (d) => {
+        this.map.set(index, d);
+        this.inflight.delete(index);
+        return d;
+      },
+      (err) => {
+        // Never cache a failure permanently — the next attempt must retry.
+        this.inflight.delete(index);
+        this.map.delete(index);
+        throw err;
+      }
+    );
     this.inflight.set(index, p);
     return p;
   }
