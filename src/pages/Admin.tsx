@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   LayoutDashboard,
   BookText,
@@ -14,6 +14,18 @@ import {
   X,
   ArrowLeft,
   Link2,
+  Building2,
+  FolderTree,
+  Tags,
+  LibraryBig,
+  Upload,
+  Eye,
+  ChevronDown,
+  ChevronRight,
+  AlertTriangle,
+  Archive,
+  ArrowUp,
+  ArrowDown,
 } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import {
@@ -27,16 +39,62 @@ import {
   isDriveProxyConfigured,
   type DriveMeta,
 } from "../lib/drive";
-import { local, isSupabaseConfigured } from "../lib/store";
+import { local, isSupabaseConfigured, slugifyText } from "../lib/store";
+import type { IssueDef, SeriesDef, TitleDef, VolumeDef } from "../lib/store";
+import {
+  generateIssueKeywords,
+  generateSeriesKeywords,
+  generateTitleKeywords,
+  keywordUsageCounts,
+  slugifyKeyword,
+} from "../lib/keywords";
+import CoverField from "../components/admin/CoverField";
+import KeywordEditor from "../components/admin/KeywordEditor";
 
 type Tab =
   | "overview"
+  | "tree"
+  | "publishers"
   | "titles"
   | "series"
+  | "volumes"
   | "issues"
-  | "users"
+  | "genres"
+  | "keywords"
   | "drive"
+  | "import"
+  | "users"
   | "analytics";
+
+type FocusKind = "title" | "series" | "volume" | "issue";
+const FOCUS_KEY = "zorva-admin-focus";
+
+function setFocus(tab: Tab, kind: FocusKind, id: string) {
+  try {
+    sessionStorage.setItem(FOCUS_KEY, JSON.stringify({ tab, kind, id }));
+  } catch { /* ignore */ }
+}
+function readFocus(kind: FocusKind): string | null {
+  try {
+    const raw = sessionStorage.getItem(FOCUS_KEY);
+    if (!raw) return null;
+    const f = JSON.parse(raw) as { kind?: string; id?: string };
+    if (f.kind === kind && f.id) {
+      sessionStorage.removeItem(FOCUS_KEY);
+      return f.id;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+const splitNames = (v: string) => v.split(",").map((c) => c.trim()).filter(Boolean);
+const tmpId = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+const uniqueSlug = (base: string, taken: Set<string>) => {
+  let slug = base || "title";
+  let n = 2;
+  while (taken.has(slug)) slug = `${base}-${n++}`;
+  return slug;
+};
 
 export default function Admin() {
   const { user, isAdmin, loading, logout } = useAuth();
@@ -76,24 +134,40 @@ export default function Admin() {
           <span className="admin-brand-sub">Admin</span>
         </div>
         <nav>
+          <div className="admin-nav-group">Dashboard</div>
           <button className={tab === "overview" ? "is-on" : ""} onClick={() => setTab("overview")}><LayoutDashboard size={16} /> Overview</button>
-          <button className={tab === "titles" ? "is-on" : ""} onClick={() => setTab("titles")}><BookText size={16} /> Titles</button>
-          <button className={tab === "series" ? "is-on" : ""} onClick={() => setTab("series")}><Layers size={16} /> Series</button>
+          <button className={tab === "tree" ? "is-on" : ""} onClick={() => setTab("tree")}><FolderTree size={16} /> Content tree</button>
+          <div className="admin-nav-group">Catalog</div>
+          <button className={tab === "publishers" ? "is-on" : ""} onClick={() => setTab("publishers")}><Building2 size={16} /> Publishers</button>
+          <button className={tab === "titles" ? "is-on" : ""} onClick={() => setTab("titles")}><BookText size={16} /> Main titles</button>
+          <button className={tab === "series" ? "is-on" : ""} onClick={() => setTab("series")}><Layers size={16} /> Publication runs</button>
+          <button className={tab === "volumes" ? "is-on" : ""} onClick={() => setTab("volumes")}><LibraryBig size={16} /> Volumes</button>
           <button className={tab === "issues" ? "is-on" : ""} onClick={() => setTab("issues")}><FileText size={16} /> Issues</button>
-          <button className={tab === "users" ? "is-on" : ""} onClick={() => setTab("users")}><Users size={16} /> Users</button>
+          <button className={tab === "genres" ? "is-on" : ""} onClick={() => setTab("genres")}><BookText size={16} /> Genres</button>
+          <button className={tab === "keywords" ? "is-on" : ""} onClick={() => setTab("keywords")}><Tags size={16} /> Keywords</button>
+          <div className="admin-nav-group">Assets &amp; tools</div>
           <button className={tab === "drive" ? "is-on" : ""} onClick={() => setTab("drive")}><HardDrive size={16} /> Google Drive</button>
+          <button className={tab === "import" ? "is-on" : ""} onClick={() => setTab("import")}><Upload size={16} /> Bulk import (CSV)</button>
+          <div className="admin-nav-group">System</div>
+          <button className={tab === "users" ? "is-on" : ""} onClick={() => setTab("users")}><Users size={16} /> Users</button>
           <button className={tab === "analytics" ? "is-on" : ""} onClick={() => setTab("analytics")}><TrendingUp size={16} /> Analytics</button>
         </nav>
         <button className="dash-logout" onClick={logout}>Sign out</button>
       </aside>
 
       <main className="admin-main">
-        {tab === "overview" && <Overview />}
+        {tab === "overview" && <Overview go={setTab} />}
+        {tab === "tree" && <ContentTree go={setTab} />}
+        {tab === "publishers" && <PublishersManager />}
         {tab === "titles" && <TitlesEditor />}
         {tab === "series" && <SeriesEditor />}
+        {tab === "volumes" && <VolumesEditor />}
         {tab === "issues" && <IssuesEditor />}
+        {tab === "genres" && <GenresManager />}
+        {tab === "keywords" && <KeywordsManager />}
         {tab === "users" && <UsersManager />}
         {tab === "drive" && <DriveManager />}
+        {tab === "import" && <BulkImport />}
         {tab === "analytics" && <Analytics />}
       </main>
     </div>
@@ -102,7 +176,7 @@ export default function Admin() {
 
 /* ---------------- Overview ---------------- */
 
-function Overview() {
+function Overview({ go }: { go: (t: Tab) => void }) {
   const { user } = useAuth();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [users, setUsers] = useState<{ username: string; role: string }[]>([]);
@@ -117,6 +191,15 @@ function Overview() {
   const publishedTitles = (catalog?.titles || []).filter((t) => t.status === "published").length;
   const totalIssues = catalog?.issues.length || 0;
   const totalSeries = catalog?.series.length || 0;
+  const totalVolumes = catalog?.volumes.length || 0;
+  const missingCovers = catalog
+    ? catalog.titles.filter((t) => !t.coverAssetId).length +
+      catalog.series.filter((s) => !s.coverAssetId).length +
+      catalog.issues.filter((i) => !i.coverAssetId).length
+    : 0;
+  const issuesWithoutFile = catalog
+    ? catalog.issues.filter((i) => !i.fileAsset?.externalFileId).length
+    : 0;
 
   return (
     <div>
@@ -124,10 +207,27 @@ function Overview() {
       <p className="admin-sub">Signed in as {user?.username}.</p>
       <div className="stat-grid">
         <Stat label="Published titles" value={publishedTitles} />
-        <Stat label="Series / runs" value={totalSeries} />
+        <Stat label="Publication runs" value={totalSeries} />
+        <Stat label="Volumes" value={totalVolumes} />
         <Stat label="Issues" value={totalIssues} />
+        <Stat label="Missing covers" value={missingCovers} />
+        <Stat label="Issues without a file" value={issuesWithoutFile} />
         <Stat label="Registered users" value={users.length} />
       </div>
+      <div className="admin-btns" style={{ marginBottom: 18 }}>
+        <button className="dash-action" onClick={() => go("tree")}><FolderTree size={14} /> Open content tree</button>
+        <button className="dash-action" onClick={() => go("drive")}><HardDrive size={14} /> Link a Drive file</button>
+        <button className="dash-action" onClick={() => go("import")}><Upload size={14} /> Bulk-import issues</button>
+      </div>
+      {isSupabaseConfigured && (
+        <div className="admin-note">
+          <strong>Catalog overhaul:</strong> volumes, keyword joins, cover
+          storage and the extra metadata columns need
+          <code> sql/migration-catalog-overhaul.sql </code>
+          run once in the Supabase SQL Editor. Until then, everything else
+          keeps saving and those fields simply stay empty.
+        </div>
+      )}
       <div className="admin-note">
         <strong>Google Drive:</strong> Comic files stream from Google Drive
         — via the configured backend proxy when one is set, otherwise via
@@ -153,37 +253,139 @@ function TitlesEditor() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<Catalog["titles"][number] | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
 
   useEffect(() => {
-    getCatalog().then(setCatalog);
+    getCatalog().then((c) => {
+      setCatalog(c);
+      const fid = readFocus("title");
+      if (fid) {
+        const t = c.titles.find((x) => x.id === fid);
+        if (t) {
+          setDraft({ ...t });
+          setEditing(true);
+        }
+      }
+    });
   }, []);
 
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] }
+    );
+    setCatalog(await getCatalog());
+  };
+
+  const addPublisherByName = (name: string): string | null => {
+    if (!catalog || !name.trim()) return null;
+    const existing = catalog.publishers.find(
+      (p) => p.name.toLowerCase() === name.trim().toLowerCase()
+    );
+    if (existing) return existing.id;
+    const pub = {
+      id: tmpId("tmp-pub"),
+      slug: slugifyText(name),
+      name: name.trim(),
+      description: "",
+    };
+    setCatalog({ ...catalog, publishers: [...catalog.publishers, pub] });
+    return pub.id;
+  };
+
   const startNew = () => {
+    setError("");
+    setNotice("");
     setDraft({
-      id: "tmp-" + Date.now(),
+      id: tmpId("tmp-title"),
       slug: "",
       name: "",
+      altTitle: "",
       description: "",
       synopsis: "",
       franchiseId: catalog?.franchises[0]?.id || null,
       primaryPublisherId: catalog?.publishers[0]?.id || null,
       coverAssetId: null,
+      bannerUrl: null,
+      language: "en",
       status: "draft",
       featured: false,
+      sortOrder: 0,
       genreIds: [],
+      keywords: [],
+      characterNames: [],
+      creatorNames: [],
     });
     setEditing(true);
   };
 
   const save = async () => {
     if (!catalog || !draft) return;
-    const titles = catalog.titles.filter((t) => t.id !== draft.id);
-    titles.push(draft);
-    const next = { ...catalog, titles };
-    await saveCatalog(next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] });
-    setCatalog(next);
-    setEditing(false);
-    setDraft(null);
+    setError("");
+    if (!draft.name.trim()) return setError("Give the title a name.");
+    if (!draft.slug.trim()) return setError("Give the title a slug (the URL name).");
+    const taken = new Set(
+      catalog.titles.filter((t) => t.id !== draft.id).map((t) => t.slug)
+    );
+    if (taken.has(draft.slug.trim())) {
+      return setError(
+        `Slug “${draft.slug}” is already used by another title — duplicates break public URLs.`
+      );
+    }
+    const publisherName = catalog.publishers.find(
+      (p) => p.id === draft.primaryPublisherId
+    )?.name;
+    const franchiseName = catalog.franchises.find(
+      (f) => f.id === draft.franchiseId
+    )?.name;
+    const genreNames = draft.genreIds
+      .map((id) => catalog.genres.find((g) => g.id === id)?.name)
+      .filter(Boolean) as string[];
+    const withSmart: TitleDef = {
+      ...draft,
+      // Smart keywords are always unioned in on save (dedupe by slug).
+      keywords: [
+        ...new Set([
+          ...draft.keywords,
+          ...generateTitleKeywords({
+            name: draft.name,
+            altTitle: draft.altTitle,
+            publisherName,
+            franchiseName,
+            genreNames,
+            characterNames: draft.characterNames,
+            creatorNames: draft.creatorNames,
+          }),
+        ]),
+      ],
+    };
+    try {
+      const titles = catalog.titles.filter((t) => t.id !== withSmart.id);
+      titles.push(withSmart);
+      await persist({ ...catalog, titles });
+      setEditing(false);
+      setDraft(null);
+      setNotice(`Saved “${withSmart.name}”.`);
+    } catch {
+      setError("Saving failed — check the Supabase setup/migration, then retry.");
+    }
+  };
+
+  const trash = async (t: TitleDef) => {
+    if (!catalog) return;
+    const runs = catalog.series.filter((s) => s.titleId === t.id);
+    if (runs.length > 0) {
+      if (!window.confirm(`“${t.name}” has ${runs.length} publication run(s). Archive the title instead of deleting it?`)) return;
+      const titles = catalog.titles.map((x) =>
+        x.id === t.id ? { ...x, status: "archived" as const } : x
+      );
+      await persist({ ...catalog, titles });
+      setNotice(`Archived “${t.name}” (its runs and issues are untouched).`);
+      return;
+    }
+    if (!window.confirm(`Delete “${t.name}”? This cannot be undone. (Drive files themselves are never deleted.)`)) return;
+    await persist({ ...catalog, titles: catalog.titles.filter((x) => x.id !== t.id) });
+    setNotice(`Deleted “${t.name}”.`);
   };
 
   if (editing && draft) {
@@ -192,8 +394,10 @@ function TitlesEditor() {
         draft={draft}
         setDraft={setDraft}
         catalog={catalog}
-        onSave={save}
-        onCancel={() => { setEditing(false); setDraft(null); }}
+        error={error}
+        onAddPublisher={addPublisherByName}
+        onSave={() => void save()}
+        onCancel={() => { setEditing(false); setDraft(null); setError(""); }}
       />
     );
   }
@@ -201,25 +405,53 @@ function TitlesEditor() {
   return (
     <div>
       <div className="admin-row-head">
-        <h1 className="display admin-title">Titles</h1>
+        <h1 className="display admin-title">Main titles</h1>
         <button className="dash-save" onClick={startNew}><Plus size={15} /> New title</button>
       </div>
+      <p className="admin-sub">
+        The hub every publication run belongs to (e.g. “Secret Wars”). Runs
+        added under a title never mix their issues with other runs.
+      </p>
+      {notice && <p className="admin-note">{notice}</p>}
       <table className="admin-table">
-        <thead><tr><th>Title</th><th>Franchise</th><th>Status</th><th>Genres</th><th></th></tr></thead>
+        <thead><tr><th>Title</th><th>Publisher</th><th>Genres</th><th>Keywords</th><th>Status</th><th></th></tr></thead>
         <tbody>
           {catalog?.titles.map((t) => {
-            const fr = catalog.franchises.find((f) => f.id === t.franchiseId)?.name;
+            const pub = catalog.publishers.find((p) => p.id === t.primaryPublisherId)?.name;
             const genres = catalog.genres.filter((g) => t.genreIds.includes(g.id)).map((g) => g.name).join(", ");
             return (
-              <tr key={t.id} onClick={() => { setEditing(true); setDraft({ ...t }); }}>
-                <td className="cell-strong">{t.name}</td>
-                <td>{fr || "—"}</td>
-                <td><span className={`status-pill s-${t.status}`}>{t.status}</span></td>
+              <tr key={t.id} onClick={() => { setError(""); setEditing(true); setDraft({ ...t }); }}>
+                <td className="cell-strong">{t.name}{t.featured ? " ✳" : ""}</td>
+                <td>{pub || "—"}</td>
                 <td>{genres || "—"}</td>
-                <td className="cell-actions"><Trash2 size={14} /></td>
+                <td>{t.keywords.length}</td>
+                <td><span className={`status-pill s-${t.status}`}>{t.status}</span></td>
+                <td className="cell-actions">
+                  {t.status === "published" && (
+                    <a
+                      href={`/title/${t.slug}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="Preview public page"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Eye size={14} />
+                    </a>
+                  )}
+                  <button
+                    className="icon-btn"
+                    title={catalog.series.some((s) => s.titleId === t.id) ? "Archive title (has runs)" : "Delete title"}
+                    onClick={(e) => { e.stopPropagation(); void trash(t); }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </td>
               </tr>
             );
           })}
+          {catalog && catalog.titles.length === 0 && (
+            <tr><td colSpan={6}>No main titles yet — create the first hub above.</td></tr>
+          )}
         </tbody>
       </table>
     </div>
@@ -230,50 +462,89 @@ function TitleEditor({
   draft,
   setDraft,
   catalog,
+  error,
+  onAddPublisher,
   onSave,
   onCancel,
 }: {
   draft: Catalog["titles"][number];
   setDraft: (t: Catalog["titles"][number]) => void;
   catalog: Catalog | null;
+  error: string;
+  onAddPublisher: (name: string) => string | null;
   onSave: () => void;
   onCancel: () => void;
 }) {
+  const [newPub, setNewPub] = useState("");
   const set = (patch: Partial<Catalog["titles"][number]>) => setDraft({ ...draft, ...patch });
-  const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   const toggleGenre = (id: string) =>
     set({ genreIds: draft.genreIds.includes(id) ? draft.genreIds.filter((g) => g !== id) : [...draft.genreIds, id] });
+
+  const publisherName = catalog?.publishers.find((p) => p.id === draft.primaryPublisherId)?.name;
+  const franchiseName = catalog?.franchises.find((f) => f.id === draft.franchiseId)?.name;
+  const genreNames = (catalog?.genres || [])
+    .filter((g) => draft.genreIds.includes(g.id))
+    .map((g) => g.name);
+  const suggestions = generateTitleKeywords({
+    name: draft.name,
+    altTitle: draft.altTitle,
+    publisherName,
+    franchiseName,
+    genreNames,
+    characterNames: draft.characterNames,
+    creatorNames: draft.creatorNames,
+  });
 
   return (
     <div className="admin-editor">
       <div className="admin-row-head">
         <h1 className="display admin-title">{draft.name || "New title"}</h1>
         <div className="admin-btns">
+          {draft.slug && (
+            <a className="dash-action" href={`/title/${draft.slug}`} target="_blank" rel="noreferrer">
+              <Eye size={14} /> Preview
+            </a>
+          )}
           <button className="dash-action" onClick={onCancel}><X size={14} /> Cancel</button>
           <button className="dash-save" onClick={onSave}><Save size={15} /> Save</button>
         </div>
       </div>
+      {error && <p className="admin-note admin-note-error">{error}</p>}
+
       <div className="pref-grid">
         <label className="field">
           <span className="field-label">Name</span>
-          <input value={draft.name} onChange={(e) => set({ name: e.target.value, slug: slugify(e.target.value) })} />
+          <input
+            value={draft.name}
+            onChange={(e) => {
+              const name = e.target.value;
+              const autoSlug =
+                !draft.slug || draft.slug === slugifyText(draft.name);
+              set({ name, slug: autoSlug ? slugifyText(name) : draft.slug });
+            }}
+          />
         </label>
         <label className="field">
-          <span className="field-label">Slug</span>
-          <input value={draft.slug} onChange={(e) => set({ slug: e.target.value })} />
+          <span className="field-label">Slug (public URL)</span>
+          <input value={draft.slug} onChange={(e) => set({ slug: slugifyText(e.target.value) })} />
+          <span className="field-hint">Unique per title — changing it breaks existing links.</span>
         </label>
         <label className="field">
-          <span className="field-label">Franchise</span>
-          <select value={draft.franchiseId || ""} onChange={(e) => set({ franchiseId: e.target.value || null })}>
-            <option value="">—</option>
-            {catalog?.franchises.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
-          </select>
+          <span className="field-label">Alternative title</span>
+          <input value={draft.altTitle} onChange={(e) => set({ altTitle: e.target.value })} placeholder="e.g. SW (1984)" />
         </label>
         <label className="field">
           <span className="field-label">Publisher</span>
           <select value={draft.primaryPublisherId || ""} onChange={(e) => set({ primaryPublisherId: e.target.value || null })}>
-            <option value="">—</option>
+            <option value="">— None —</option>
             {catalog?.publishers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">Franchise / universe</span>
+          <select value={draft.franchiseId || ""} onChange={(e) => set({ franchiseId: e.target.value || null })}>
+            <option value="">—</option>
+            {catalog?.franchises.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
           </select>
         </label>
         <label className="field">
@@ -286,13 +557,66 @@ function TitleEditor({
           </select>
         </label>
         <label className="field">
-          <span className="field-label">Featured</span>
+          <span className="field-label">Featured on homepage</span>
           <select value={draft.featured ? "1" : "0"} onChange={(e) => set({ featured: e.target.value === "1" })}>
             <option value="0">No</option>
             <option value="1">Yes</option>
           </select>
         </label>
+        <label className="field">
+          <span className="field-label">Language</span>
+          <input value={draft.language} onChange={(e) => set({ language: e.target.value })} placeholder="en" />
+        </label>
+        <label className="field">
+          <span className="field-label">Sort order</span>
+          <input type="number" value={draft.sortOrder} onChange={(e) => set({ sortOrder: Number(e.target.value) })} />
+        </label>
       </div>
+
+      <div className="kw-add-row" style={{ marginBottom: 18 }}>
+        <input
+          value={newPub}
+          onChange={(e) => setNewPub(e.target.value)}
+          placeholder="New publisher name…"
+          aria-label="New publisher name"
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              const id = onAddPublisher(newPub);
+              if (id) { set({ primaryPublisherId: id }); setNewPub(""); }
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="dash-action"
+          onClick={() => {
+            const id = onAddPublisher(newPub);
+            if (id) { set({ primaryPublisherId: id }); setNewPub(""); }
+          }}
+          disabled={!newPub.trim()}
+        >
+          <Plus size={14} /> Create publisher &amp; select
+        </button>
+      </div>
+
+      <div className="pref-grid">
+        <CoverField
+          label="Title poster / cover"
+          hint="Portrait comic-cover ratio works best."
+          name={draft.name}
+          value={draft.coverAssetId}
+          onChange={(v) => set({ coverAssetId: v })}
+        />
+        <CoverField
+          label="Banner artwork"
+          hint="Wide landscape artwork shown behind the title hero."
+          name={draft.name}
+          value={draft.bannerUrl}
+          onChange={(v) => set({ bannerUrl: v })}
+        />
+      </div>
+
       <label className="field">
         <span className="field-label">Description</span>
         <textarea value={draft.description} onChange={(e) => set({ description: e.target.value })} rows={2} />
@@ -301,12 +625,33 @@ function TitleEditor({
         <span className="field-label">Synopsis</span>
         <textarea value={draft.synopsis} onChange={(e) => set({ synopsis: e.target.value })} rows={4} />
       </label>
+
+      <div className="pref-grid">
+        <label className="field">
+          <span className="field-label">Main characters (comma-separated)</span>
+          <input
+            value={draft.characterNames.join(", ")}
+            onChange={(e) => set({ characterNames: splitNames(e.target.value) })}
+            placeholder="e.g. Doctor Doom, Beyonder"
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">Creators (comma-separated)</span>
+          <input
+            value={draft.creatorNames.join(", ")}
+            onChange={(e) => set({ creatorNames: splitNames(e.target.value) })}
+            placeholder="e.g. Jonathan Hickman"
+          />
+        </label>
+      </div>
+
       <div className="dash-section">
         <h3 className="dash-sub">Genres</h3>
         <div className="genre-grid">
           {catalog?.genres.map((g) => (
             <button
               key={g.id}
+              type="button"
               className={`genre-chip ${draft.genreIds.includes(g.id) ? "is-on" : ""}`}
               onClick={() => toggleGenre(g.id)}
             >
@@ -316,58 +661,167 @@ function TitleEditor({
           ))}
         </div>
       </div>
+
+      <KeywordEditor
+        label="Keywords (search)"
+        value={draft.keywords}
+        onChange={(next) => set({ keywords: next })}
+        suggestions={suggestions}
+        registry={(catalog?.keywords || []).map((k) => k.name)}
+      />
+      <span className="field-hint">
+        Smart keywords from the fields above are merged automatically on save.
+      </span>
     </div>
   );
 }
 
-/* ---------------- Series editor ---------------- */
+
+/* ---------------- Series editor (publication runs) ---------------- */
+
+const RUN_FORMATS: [string, string][] = [
+  ["ongoing", "Ongoing series"],
+  ["limited", "Limited series"],
+  ["mini_series", "Mini-series"],
+  ["one_shot", "One-shot"],
+  ["annual", "Annual"],
+  ["graphic_novel", "Graphic novel"],
+  ["trade_paperback", "Trade paperback"],
+  ["omnibus", "Omnibus"],
+  ["reprint", "Reprint"],
+  ["manga", "Manga"],
+];
 
 function SeriesEditor() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [filter, setFilter] = useState<string>("all");
   const [draft, setDraft] = useState<Catalog["series"][number] | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
 
-  useEffect(() => { getCatalog().then(setCatalog); }, []);
+  useEffect(() => {
+    getCatalog().then((c) => {
+      setCatalog(c);
+      const fid = readFocus("series");
+      if (fid) {
+        const s = c.series.find((x) => x.id === fid);
+        if (s) setDraft({ ...s });
+      }
+    });
+  }, []);
   if (!catalog) return <div className="page-loading">Loading…</div>;
 
   const series = catalog.series.filter((s) => filter === "all" || s.titleId === filter);
 
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] }
+    );
+    setCatalog(await getCatalog());
+  };
+
   const save = async () => {
     if (!draft) return;
-    const arr = catalog.series.filter((s) => s.id !== draft.id);
-    arr.push(draft);
-    const next = { ...catalog, series: arr };
-    await saveCatalog(next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] });
-    setCatalog(next);
+    setError("");
+    if (!draft.name.trim()) return setError("Give the run a name (e.g. “Secret Wars (2015)”).");
+    if (!draft.titleId) return setError("Pick the main title this run belongs to.");
+    if (draft.startYear && draft.endYear && draft.endYear < draft.startYear) {
+      return setError("End year can't be before the start year.");
+    }
+    const title = catalog.titles.find((t) => t.id === draft.titleId);
+    const publisherName =
+      catalog.publishers.find((p) => p.id === draft.publisherId)?.name ||
+      catalog.publishers.find((p) => p.id === title?.primaryPublisherId)?.name;
+    const smart = generateSeriesKeywords({
+      titleName: title?.name || "",
+      seriesName: draft.name,
+      startYear: draft.startYear,
+      endYear: draft.endYear,
+      publisherName,
+      imprint: draft.imprint,
+      format: draft.format,
+      genreNames: (title?.genreIds || [])
+        .map((id) => catalog.genres.find((g) => g.id === id)?.name)
+        .filter(Boolean) as string[],
+      creatorNames: title?.creatorNames || [],
+      characterNames: title?.characterNames || [],
+    });
+    const withSmart: SeriesDef = {
+      ...draft,
+      keywords: [...new Set([...draft.keywords, ...smart])],
+    };
+    try {
+      const arr = catalog.series.filter((s) => s.id !== withSmart.id);
+      // Keep existing order stable-ish: replace in place when editing.
+      const idx = catalog.series.findIndex((s) => s.id === withSmart.id);
+      if (idx >= 0) arr.splice(idx, 0, withSmart);
+      else arr.push(withSmart);
+      await persist({ ...catalog, series: arr });
+      setDraft(null);
+      setNotice(`Saved run “${withSmart.name}”.`);
+    } catch {
+      setError("Saving failed — check the Supabase setup/migration, then retry.");
+    }
+  };
+
+  const deleteRun = async (s: SeriesDef) => {
+    const vols = catalog.volumes.filter((v) => v.seriesId === s.id);
+    const issues = catalog.issues.filter((i) => i.seriesId === s.id);
+    if (!window.confirm(
+      `Delete run “${s.name}” together with its ${vols.length} volume(s) and ${issues.length} issue(s)? The files in Google Drive are NOT deleted.`
+    )) return;
+    await persist({
+      ...catalog,
+      series: catalog.series.filter((x) => x.id !== s.id),
+      volumes: catalog.volumes.filter((v) => v.seriesId !== s.id),
+      issues: catalog.issues.filter((i) => i.seriesId !== s.id),
+    });
     setDraft(null);
+    setNotice(`Deleted run “${s.name}”.`);
   };
 
   return (
     <div>
       <div className="admin-row-head">
-        <h1 className="display admin-title">Series / runs</h1>
-        <button className="dash-save" onClick={() => setDraft({
-          id: "tmp-" + Date.now(), titleId: catalog.titles[0]?.id || "", name: "",
+        <h1 className="display admin-title">Publication runs</h1>
+        <button className="dash-save" onClick={() => { setError(""); setDraft({
+          id: tmpId("tmp-series"), titleId: catalog.titles[0]?.id || "", name: "",
           volumeNumber: null, startYear: new Date().getFullYear(), endYear: null,
-          publisherId: null, format: "ongoing", description: "", coverAssetId: null,
-          status: "draft", sortOrder: 0,
-        })}><Plus size={15} /> New run</button>
+          publisherId: null, imprint: "", format: "ongoing", description: "", coverAssetId: null,
+          status: "draft", sortOrder: 0, keywords: [],
+        }); }}><Plus size={15} /> New run</button>
       </div>
+      <p className="admin-sub">
+        A distinct publishing run of a main title — “Secret Wars (1984)” and
+        “Secret Wars (2015)” are separate runs and never share issues.
+      </p>
+      {notice && <p className="admin-note">{notice}</p>}
+      <select className="admin-filter" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter runs by title">
+        <option value="all">All titles</option>
+        {catalog.titles.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+      </select>
       <table className="admin-table">
-        <thead><tr><th>Run</th><th>Title</th><th>Years</th><th>Format</th><th>Status</th></tr></thead>
+        <thead><tr><th>Run</th><th>Main title</th><th>Years</th><th>Format</th><th>Issues</th><th>Volumes</th><th>Status</th></tr></thead>
         <tbody>
           {series.map((s) => {
             const t = catalog.titles.find((x) => x.id === s.titleId)?.name;
+            const issueCount = catalog.issues.filter((i) => i.seriesId === s.id).length;
+            const volCount = catalog.volumes.filter((v) => v.seriesId === s.id).length;
             return (
-              <tr key={s.id} onClick={() => setDraft({ ...s })}>
+              <tr key={s.id} onClick={() => { setError(""); setDraft({ ...s }); }}>
                 <td className="cell-strong">{s.name}</td>
                 <td>{t}</td>
                 <td>{s.startYear ? `${s.startYear}${s.endYear ? "–" + s.endYear : ""}` : "—"}</td>
-                <td>{s.format}</td>
+                <td>{s.format.replace(/_/g, " ")}</td>
+                <td>{issueCount}</td>
+                <td>{volCount}</td>
                 <td><span className={`status-pill s-${s.status}`}>{s.status}</span></td>
               </tr>
             );
           })}
+          {series.length === 0 && (
+            <tr><td colSpan={7}>No runs yet — create one under a main title.</td></tr>
+          )}
         </tbody>
       </table>
 
@@ -377,19 +831,31 @@ function SeriesEditor() {
             <h1 className="display admin-title">{draft.name || "New run"}</h1>
             <div className="admin-btns">
               <button className="dash-action" onClick={() => setDraft(null)}><X size={14} /> Cancel</button>
-              <button className="dash-save" onClick={save}><Save size={15} /> Save</button>
+              <button className="dash-save" onClick={() => void save()}><Save size={15} /> Save</button>
             </div>
           </div>
+          {error && <p className="admin-note admin-note-error">{error}</p>}
           <div className="pref-grid">
             <label className="field">
               <span className="field-label">Run name</span>
-              <input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+              <input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="e.g. Secret Wars (2015)" />
             </label>
             <label className="field">
-              <span className="field-label">Title</span>
+              <span className="field-label">Main title</span>
               <select value={draft.titleId} onChange={(e) => setDraft({ ...draft, titleId: e.target.value })}>
                 {catalog.titles.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>
+            </label>
+            <label className="field">
+              <span className="field-label">Publisher (override)</span>
+              <select value={draft.publisherId || ""} onChange={(e) => setDraft({ ...draft, publisherId: e.target.value || null })}>
+                <option value="">— Use title's publisher —</option>
+                {catalog.publishers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </label>
+            <label className="field">
+              <span className="field-label">Imprint</span>
+              <input value={draft.imprint} onChange={(e) => setDraft({ ...draft, imprint: e.target.value })} placeholder="e.g. Marvel Knights" />
             </label>
             <label className="field">
               <span className="field-label">Start year</span>
@@ -400,18 +866,12 @@ function SeriesEditor() {
               <input type="number" value={draft.endYear ?? ""} onChange={(e) => setDraft({ ...draft, endYear: e.target.value ? Number(e.target.value) : null })} />
             </label>
             <label className="field">
-              <span className="field-label">Volume</span>
-              <input value={draft.volumeNumber ?? ""} onChange={(e) => setDraft({ ...draft, volumeNumber: e.target.value })} />
-            </label>
-            <label className="field">
               <span className="field-label">Format</span>
               <select value={draft.format} onChange={(e) => setDraft({ ...draft, format: e.target.value })}>
-                <option value="ongoing">Ongoing</option>
-                <option value="limited">Limited</option>
-                <option value="one_shot">One-shot</option>
-                <option value="graphic_novel">Graphic novel</option>
-                <option value="omnibus">Omnibus</option>
-                <option value="reprint">Reprint</option>
+                {RUN_FORMATS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+                {!RUN_FORMATS.some(([v]) => v === draft.format) && draft.format && (
+                  <option value={draft.format}>{draft.format.replace(/_/g, " ")}</option>
+                )}
               </select>
             </label>
             <label className="field">
@@ -420,6 +880,7 @@ function SeriesEditor() {
                 <option value="draft">Draft</option>
                 <option value="published">Published</option>
                 <option value="unpublished">Unpublished</option>
+                <option value="archived">Archived</option>
               </select>
             </label>
             <label className="field">
@@ -427,15 +888,46 @@ function SeriesEditor() {
               <input type="number" value={draft.sortOrder} onChange={(e) => setDraft({ ...draft, sortOrder: Number(e.target.value) })} />
             </label>
           </div>
+          <CoverField
+            label="Run cover"
+            hint="Shown on the run page and title-hub run cards."
+            name={draft.name}
+            value={draft.coverAssetId}
+            onChange={(v) => setDraft({ ...draft, coverAssetId: v })}
+          />
           <label className="field">
             <span className="field-label">Description</span>
             <textarea value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} rows={3} />
           </label>
+          <KeywordEditor
+            label="Keywords (search)"
+            value={draft.keywords}
+            onChange={(next) => setDraft({ ...draft, keywords: next })}
+            suggestions={generateSeriesKeywords({
+              titleName: catalog.titles.find((t) => t.id === draft.titleId)?.name || "",
+              seriesName: draft.name,
+              startYear: draft.startYear,
+              endYear: draft.endYear,
+              publisherName: catalog.publishers.find((p) => p.id === draft.publisherId)?.name,
+              imprint: draft.imprint,
+              format: draft.format,
+            })}
+            registry={catalog.keywords.map((k) => k.name)}
+          />
+          <div className="admin-btns" style={{ marginTop: 14 }}>
+            <button
+              className="dash-action danger"
+              onClick={() => void deleteRun(draft)}
+            >
+              <Trash2 size={14} /> Delete this run…
+            </button>
+          </div>
         </div>
       )}
     </div>
   );
 }
+
 
 /* ---------------- Issues editor ---------------- */
 
@@ -443,91 +935,697 @@ function IssuesEditor() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [seriesFilter, setSeriesFilter] = useState<string>("all");
   const [draft, setDraft] = useState<Catalog["issues"][number] | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
 
-  useEffect(() => { getCatalog().then(setCatalog); }, []);
+  useEffect(() => {
+    getCatalog().then((c) => {
+      setCatalog(c);
+      const fid = readFocus("issue");
+      if (fid) {
+        const i = c.issues.find((x) => x.id === fid);
+        if (i) setDraft({ ...i });
+      }
+    });
+  }, []);
   if (!catalog) return <div className="page-loading">Loading…</div>;
 
   const seriesList = catalog.series;
-  const issues = catalog.issues.filter((i) => seriesFilter === "all" || i.seriesId === seriesFilter);
+  const issues = catalog.issues.filter(
+    (i) => seriesFilter === "all" || i.seriesId === seriesFilter
+  );
+
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] }
+    );
+    setCatalog(await getCatalog());
+  };
 
   const save = async () => {
     if (!draft) return;
-    const arr = catalog.issues.filter((i) => i.id !== draft.id);
-    arr.push(draft);
-    const next = { ...catalog, issues: arr };
-    await saveCatalog(next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] });
-    setCatalog(next);
-    setDraft(null);
+    setError("");
+    if (!draft.issueNumber.trim()) return setError("Give the issue a number (e.g. 1, Annual 1, Prologue).");
+    if (!draft.seriesId) return setError("Pick the publication run this issue belongs to.");
+    const dup = catalog.issues.find(
+      (i) =>
+        i.id !== draft.id &&
+        i.seriesId === draft.seriesId &&
+        (i.volumeId || null) === (draft.volumeId || null) &&
+        i.issueNumber.trim().toLowerCase() === draft.issueNumber.trim().toLowerCase()
+    );
+    if (dup) {
+      return setError(
+        `Issue #${draft.issueNumber} already exists in this run${draft.volumeId ? " and volume" : ""}. Pick a different number so it can't be attached twice.`
+      );
+    }
+    const series = catalog.series.find((s) => s.id === draft.seriesId);
+    const title = series ? catalog.titles.find((t) => t.id === series.titleId) : undefined;
+    const volume = draft.volumeId
+      ? catalog.volumes.find((v) => v.id === draft.volumeId)
+      : undefined;
+    const smart = generateIssueKeywords({
+      titleName: title?.name || "",
+      seriesName: series?.name || "",
+      startYear: series?.startYear ?? undefined,
+      volumeName: volume?.name,
+      issueNumber: draft.issueNumber,
+      issueTitle: draft.issueTitle,
+      creatorNames: draft.creatorNames,
+      characterNames: draft.characterNames,
+      genreNames: draft.genreIds
+        .map((id) => catalog.genres.find((g) => g.id === id)?.name)
+        .filter(Boolean) as string[],
+      storyArcs: draft.storyArcs,
+    });
+    const withSmart: IssueDef = {
+      ...draft,
+      keywords: [...new Set([...draft.keywords, ...smart])],
+    };
+    try {
+      const arr = catalog.issues.filter((i) => i.id !== withSmart.id);
+      const idx = catalog.issues.findIndex((i) => i.id === withSmart.id);
+      if (idx >= 0) arr.splice(idx, 0, withSmart);
+      else arr.push(withSmart);
+      await persist({ ...catalog, issues: arr });
+      setDraft(null);
+      setNotice(`Saved issue #${withSmart.issueNumber}.`);
+    } catch {
+      setError("Saving failed — check the Supabase setup/migration, then retry.");
+    }
   };
+
+  const bulkStatus = async (status: string) => {
+    if (!selected.size) return;
+    const issuesNext = catalog.issues.map((i) =>
+      selected.has(i.id) ? { ...i, status } : i
+    );
+    await persist({ ...catalog, issues: issuesNext });
+    setNotice(`Set ${selected.size} issue(s) to ${status}.`);
+    setSelected(new Set());
+  };
+
+  const deleteDraft = async () => {
+    if (!draft) return;
+    if (!window.confirm(`Delete issue #${draft.issueNumber}? The file in Google Drive is NOT deleted.`)) return;
+    await persist({ ...catalog, issues: catalog.issues.filter((i) => i.id !== draft.id) });
+    setDraft(null);
+    setNotice(`Deleted issue #${draft.issueNumber}.`);
+  };
+
+  const toggleSelect = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
 
   return (
     <div>
       <div className="admin-row-head">
         <h1 className="display admin-title">Issues</h1>
-        <button className="dash-save" onClick={() => setDraft({
-          id: "tmp-" + Date.now(), seriesId: seriesList[0]?.id || "", issueNumber: "1",
-          issueTitle: "", publicationDate: null, displayOrder: 1, description: "",
-          pageCount: 32, coverAssetId: null, status: "draft", genreIds: [],
-          creatorNames: [], fileAsset: null,
-        })}><Plus size={15} /> New issue</button>
+        <button className="dash-save" onClick={() => { setError(""); setDraft({
+          id: tmpId("tmp-issue"), seriesId: seriesList[0]?.id || "", volumeId: null,
+          issueNumber: "1", issueTitle: "", publicationDate: null,
+          displayOrder: catalog.issues.length + 1, description: "", pageCount: 32,
+          coverAssetId: null, status: "draft", genreIds: [], keywords: [],
+          characterNames: [], creatorNames: [], storyArcs: [], fileAsset: null,
+        }); }}><Plus size={15} /> New issue</button>
       </div>
-      <select className="admin-filter" value={seriesFilter} onChange={(e) => setSeriesFilter(e.target.value)}>
-        <option value="all">All series</option>
+      {notice && <p className="admin-note">{notice}</p>}
+      <select className="admin-filter" value={seriesFilter} onChange={(e) => setSeriesFilter(e.target.value)} aria-label="Filter issues by run">
+        <option value="all">All runs</option>
         {seriesList.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
       </select>
+      {selected.size > 0 && (
+        <div className="admin-btns bulk-bar">
+          <span className="field-hint">{selected.size} selected:</span>
+          <button className="dash-action" onClick={() => void bulkStatus("published")}><Check size={14} /> Publish</button>
+          <button className="dash-action" onClick={() => void bulkStatus("unpublished")}>Unpublish</button>
+          <button className="dash-action" onClick={() => void bulkStatus("archived")}><Archive size={14} /> Archive</button>
+          <button className="dash-action" onClick={() => setSelected(new Set())}>Clear</button>
+        </div>
+      )}
       <table className="admin-table">
-        <thead><tr><th>#</th><th>Title</th><th>Series</th><th>Date</th><th>Status</th></tr></thead>
+        <thead><tr><th></th><th>#</th><th>Title</th><th>Run</th><th>Volume</th><th>File</th><th>Status</th></tr></thead>
         <tbody>
           {issues.map((i) => {
             const s = catalog.series.find((x) => x.id === i.seriesId)?.name;
+            const v = i.volumeId
+              ? catalog.volumes.find((x) => x.id === i.volumeId)?.name
+              : null;
             return (
-              <tr key={i.id} onClick={() => setDraft({ ...i })}>
+              <tr key={i.id} onClick={() => { setError(""); setDraft({ ...i }); }}>
+                <td onClick={(e) => e.stopPropagation()}>
+                  <input
+                    type="checkbox"
+                    checked={selected.has(i.id)}
+                    onChange={() => toggleSelect(i.id)}
+                    aria-label={`Select issue ${i.issueNumber}`}
+                  />
+                </td>
                 <td className="cell-strong">#{i.issueNumber}</td>
                 <td>{i.issueTitle}</td>
                 <td>{s}</td>
-                <td>{i.publicationDate || "—"}</td>
+                <td>{v || "— (direct)"}</td>
+                <td>{i.fileAsset?.externalFileId ? "✓ Drive" : "—"}</td>
                 <td><span className={`status-pill s-${i.status}`}>{i.status}</span></td>
               </tr>
             );
           })}
+          {issues.length === 0 && (
+            <tr><td colSpan={7}>No issues here yet — create one, or bulk-import a CSV.</td></tr>
+          )}
+        </tbody>
+      </table>
+
+      {draft && (
+        <IssueEditorForm
+          draft={draft}
+          setDraft={setDraft}
+          catalog={catalog}
+          error={error}
+          onSave={() => void save()}
+          onCancel={() => { setDraft(null); setError(""); }}
+          onDelete={() => void deleteDraft()}
+        />
+      )}
+    </div>
+  );
+}
+
+function IssueEditorForm({
+  draft,
+  setDraft,
+  catalog,
+  error,
+  onSave,
+  onCancel,
+  onDelete,
+}: {
+  draft: IssueDef;
+  setDraft: (d: IssueDef) => void;
+  catalog: Catalog;
+  error: string;
+  onSave: () => void;
+  onCancel: () => void;
+  onDelete: () => void;
+}) {
+  const set = (patch: Partial<IssueDef>) => setDraft({ ...draft, ...patch });
+  const seriesOptions = catalog.series;
+  const volumeOptions = catalog.volumes.filter((v) => v.seriesId === draft.seriesId);
+  const series = catalog.series.find((s) => s.id === draft.seriesId);
+  const title = series ? catalog.titles.find((t) => t.id === series.titleId) : undefined;
+  const volume = draft.volumeId
+    ? catalog.volumes.find((v) => v.id === draft.volumeId)
+    : undefined;
+  const suggestions = generateIssueKeywords({
+    titleName: title?.name || "",
+    seriesName: series?.name || "",
+    startYear: series?.startYear ?? undefined,
+    volumeName: volume?.name,
+    issueNumber: draft.issueNumber,
+    issueTitle: draft.issueTitle,
+    creatorNames: draft.creatorNames,
+    characterNames: draft.characterNames,
+    genreNames: draft.genreIds
+      .map((id) => catalog.genres.find((g) => g.id === id)?.name)
+      .filter(Boolean) as string[],
+    storyArcs: draft.storyArcs,
+  });
+  const toggleGenre = (id: string) =>
+    set({ genreIds: draft.genreIds.includes(id) ? draft.genreIds.filter((g) => g !== id) : [...draft.genreIds, id] });
+
+  return (
+    <div className="admin-editor">
+      <div className="admin-row-head">
+        <h1 className="display admin-title">Issue #{draft.issueNumber || "—"}</h1>
+        <div className="admin-btns">
+          <button className="dash-action" onClick={onCancel}><X size={14} /> Cancel</button>
+          <button className="dash-save" onClick={onSave}><Save size={15} /> Save</button>
+        </div>
+      </div>
+      {error && <p className="admin-note admin-note-error">{error}</p>}
+      <div className="pref-grid">
+        <label className="field">
+          <span className="field-label">Main title</span>
+          <input value={title?.name || "—"} disabled />
+        </label>
+        <label className="field">
+          <span className="field-label">Publication run</span>
+          <select
+            value={draft.seriesId}
+            onChange={(e) => set({ seriesId: e.target.value, volumeId: null })}
+          >
+            {seriesOptions.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">Volume</span>
+          <select
+            value={draft.volumeId || ""}
+            onChange={(e) => set({ volumeId: e.target.value || null })}
+          >
+            <option value="">— Directly under the run —</option>
+            {volumeOptions.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+          </select>
+          {volumeOptions.length === 0 && (
+            <span className="field-hint">This run has no volumes yet (Volumes tab).</span>
+          )}
+        </label>
+        <label className="field">
+          <span className="field-label">Issue number</span>
+          <input value={draft.issueNumber} onChange={(e) => set({ issueNumber: e.target.value })} />
+        </label>
+        <label className="field">
+          <span className="field-label">Issue title</span>
+          <input value={draft.issueTitle} onChange={(e) => set({ issueTitle: e.target.value })} />
+        </label>
+        <label className="field">
+          <span className="field-label">Publication date</span>
+          <input type="date" value={draft.publicationDate ?? ""} onChange={(e) => set({ publicationDate: e.target.value || null })} />
+        </label>
+        <label className="field">
+          <span className="field-label">Display order</span>
+          <input type="number" value={draft.displayOrder} onChange={(e) => set({ displayOrder: Number(e.target.value) })} />
+        </label>
+        <label className="field">
+          <span className="field-label">Page count</span>
+          <input type="number" value={draft.pageCount ?? ""} onChange={(e) => set({ pageCount: e.target.value ? Number(e.target.value) : null })} />
+        </label>
+        <label className="field">
+          <span className="field-label">Status</span>
+          <select value={draft.status} onChange={(e) => set({ status: e.target.value })}>
+            <option value="draft">Draft</option>
+            <option value="published">Published</option>
+            <option value="unpublished">Unpublished</option>
+            <option value="archived">Archived</option>
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">Creators (comma-separated)</span>
+          <input
+            value={draft.creatorNames.join(", ")}
+            onChange={(e) => set({ creatorNames: splitNames(e.target.value) })}
+            placeholder="e.g. Jonathan Hickman, Esad Ribic"
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">Characters (comma-separated)</span>
+          <input
+            value={draft.characterNames.join(", ")}
+            onChange={(e) => set({ characterNames: splitNames(e.target.value) })}
+            placeholder="e.g. Doctor Doom, Reed Richards"
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">Story arcs (comma-separated)</span>
+          <input
+            value={draft.storyArcs.join(", ")}
+            onChange={(e) => set({ storyArcs: splitNames(e.target.value) })}
+            placeholder="e.g. Battleworld"
+          />
+          <span className="field-hint">Arcs group existing issues — they never duplicate records.</span>
+        </label>
+      </div>
+
+      <CoverField
+        label="Issue cover"
+        hint="Falls back to the run/title artwork on public pages when empty."
+        name={draft.issueTitle ? `#${draft.issueNumber} ${draft.issueTitle}` : `#${draft.issueNumber}`}
+        value={draft.coverAssetId}
+        onChange={(v) => set({ coverAssetId: v })}
+      />
+
+      <label className="field">
+        <span className="field-label">Google Drive reference (URL or file ID)</span>
+        <input
+          id="drive-ref"
+          value={draft.fileAsset?.externalFileId || ""}
+          onChange={(e) => {
+            const raw = e.target.value;
+            const ref = normalizeDriveRef(raw);
+            const prevName = draft.fileAsset?.originalFilename || "";
+            set({
+              fileAsset: {
+                id: draft.fileAsset?.id || "file-" + Date.now(),
+                externalFileId: ref ? ref.id : raw,
+                originalFilename: /^https?:\/\//i.test(prevName) ? "" : prevName,
+                mimeType: draft.fileAsset?.mimeType || "application/pdf",
+              },
+            });
+          }}
+          placeholder="Paste Drive URL or file ID"
+        />
+        <span className="field-hint">
+          {normalizeDriveRef(draft.fileAsset?.externalFileId || "")
+            ? "Valid Drive reference — readers stream it through /api/drive (share as “Anyone with the link”)."
+            : draft.fileAsset?.externalFileId
+              ? "That doesn't look like a Drive URL or ID yet — paste the full share link."
+              : "Enter a valid Drive file URL or ID."}
+        </span>
+      </label>
+
+      <div className="dash-section">
+        <h3 className="dash-sub">Genres</h3>
+        <div className="genre-grid">
+          {catalog.genres.map((g) => (
+            <button
+              key={g.id}
+              type="button"
+              className={`genre-chip ${draft.genreIds.includes(g.id) ? "is-on" : ""}`}
+              onClick={() => toggleGenre(g.id)}
+            >
+              {draft.genreIds.includes(g.id) && <Check size={16} />}
+              <span>{g.name}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <label className="field">
+        <span className="field-label">Description</span>
+        <textarea value={draft.description} onChange={(e) => set({ description: e.target.value })} rows={2} />
+      </label>
+
+      <KeywordEditor
+        label="Keywords (search)"
+        value={draft.keywords}
+        onChange={(next) => set({ keywords: next })}
+        suggestions={suggestions}
+        registry={catalog.keywords.map((k) => k.name)}
+      />
+
+      <div className="admin-btns" style={{ marginTop: 14 }}>
+        <button className="dash-action danger" onClick={onDelete}>
+          <Trash2 size={14} /> Delete this issue…
+        </button>
+      </div>
+    </div>
+  );
+}
+
+
+/* ---------------- Publishers manager ---------------- */
+
+function PublishersManager() {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [draft, setDraft] = useState<Catalog["publishers"][number] | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => { getCatalog().then(setCatalog); }, []);
+  if (!catalog) return <div className="page-loading">Loading…</div>;
+
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] }
+    );
+    setCatalog(await getCatalog());
+  };
+
+  const usage = (id: string) => ({
+    titles: catalog.titles.filter((t) => t.primaryPublisherId === id).length,
+    runs: catalog.series.filter((s) => s.publisherId === id).length,
+  });
+
+  const save = async () => {
+    if (!draft) return;
+    setError("");
+    if (!draft.name.trim()) return setError("Give the publisher a name.");
+    const dup = catalog.publishers.find(
+      (p) => p.id !== draft.id && p.name.toLowerCase() === draft.name.trim().toLowerCase()
+    );
+    if (dup) return setError(`A publisher named “${dup.name}” already exists.`);
+    const row = { ...draft, name: draft.name.trim(), slug: slugifyText(draft.name) };
+    try {
+      const publishers = catalog.publishers.filter((p) => p.id !== row.id);
+      publishers.push(row);
+      await persist({ ...catalog, publishers });
+      setDraft(null);
+      setNotice(`Saved publisher “${row.name}”.`);
+    } catch {
+      setError("Saving failed — check the Supabase setup/migration, then retry.");
+    }
+  };
+
+  const remove = async (p: Catalog["publishers"][number]) => {
+    const u = usage(p.id);
+    if (u.titles + u.runs > 0) {
+      setError(
+        `“${p.name}” is used by ${u.titles} title(s) and ${u.runs} run(s). Reassign those first — nothing was deleted.`
+      );
+      return;
+    }
+    if (!window.confirm(`Delete publisher “${p.name}”?`)) return;
+    await persist({ ...catalog, publishers: catalog.publishers.filter((x) => x.id !== p.id) });
+    setNotice(`Deleted publisher “${p.name}”.`);
+  };
+
+  return (
+    <div>
+      <div className="admin-row-head">
+        <h1 className="display admin-title">Publishers</h1>
+        <button className="dash-save" onClick={() => { setError(""); setDraft({ id: tmpId("tmp-pub"), slug: "", name: "", description: "" }); }}>
+          <Plus size={15} /> New publisher
+        </button>
+      </div>
+      <p className="admin-sub">The top of the public hierarchy: Library → Publisher → Main title → Run → Volume → Issue.</p>
+      {notice && <p className="admin-note">{notice}</p>}
+      {error && <p className="admin-note admin-note-error">{error}</p>}
+      <table className="admin-table">
+        <thead><tr><th>Publisher</th><th>Slug</th><th>Titles</th><th>Runs</th><th></th></tr></thead>
+        <tbody>
+          {catalog.publishers.map((p) => {
+            const u = usage(p.id);
+            return (
+              <tr key={p.id} onClick={() => { setError(""); setDraft({ ...p }); }}>
+                <td className="cell-strong">{p.name}</td>
+                <td className="cell-mono">{p.slug}</td>
+                <td>{u.titles}</td>
+                <td>{u.runs}</td>
+                <td className="cell-actions">
+                  <a href={`/publisher/${p.id}`} target="_blank" rel="noreferrer" title="Preview public page" onClick={(e) => e.stopPropagation()}>
+                    <Eye size={14} />
+                  </a>
+                  <button className="icon-btn" title="Delete publisher" onClick={(e) => { e.stopPropagation(); void remove(p); }}>
+                    <Trash2 size={14} />
+                  </button>
+                </td>
+              </tr>
+            );
+          })}
+          {catalog.publishers.length === 0 && (
+            <tr><td colSpan={5}>No publishers yet — create the first imprint above.</td></tr>
+          )}
         </tbody>
       </table>
 
       {draft && (
         <div className="admin-editor">
           <div className="admin-row-head">
-            <h1 className="display admin-title">Issue #{draft.issueNumber}</h1>
+            <h1 className="display admin-title">{draft.name || "New publisher"}</h1>
             <div className="admin-btns">
               <button className="dash-action" onClick={() => setDraft(null)}><X size={14} /> Cancel</button>
-              <button className="dash-save" onClick={save}><Save size={15} /> Save</button>
+              <button className="dash-save" onClick={() => void save()}><Save size={15} /> Save</button>
             </div>
           </div>
           <div className="pref-grid">
             <label className="field">
-              <span className="field-label">Series</span>
+              <span className="field-label">Name</span>
+              <input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="e.g. Marvel" />
+            </label>
+            <label className="field">
+              <span className="field-label">Description</span>
+              <input value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} placeholder="Shown on the public publisher page" />
+            </label>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- Volumes editor ---------------- */
+
+function VolumesEditor() {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [runFilter, setRunFilter] = useState<string>("all");
+  const [draft, setDraft] = useState<VolumeDef | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    getCatalog().then((c) => {
+      setCatalog(c);
+      const fid = readFocus("volume");
+      if (fid) {
+        const v = c.volumes.find((x) => x.id === fid);
+        if (v) setDraft({ ...v });
+      }
+    });
+  }, []);
+  if (!catalog) return <div className="page-loading">Loading…</div>;
+
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] }
+    );
+    setCatalog(await getCatalog());
+  };
+
+  const volumes = catalog.volumes
+    .filter((v) => runFilter === "all" || v.seriesId === runFilter)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+
+  const save = async () => {
+    if (!draft) return;
+    setError("");
+    if (!draft.seriesId) return setError("Pick the publication run this volume belongs to.");
+    const name = draft.name.trim() || (draft.volumeNumber ? `Volume ${draft.volumeNumber}` : "");
+    if (!name) return setError("Give the volume a name or a volume number.");
+    if (draft.volumeNumber) {
+      const volNum = draft.volumeNumber.trim().toLowerCase();
+      const dup = catalog.volumes.find(
+        (v) =>
+          v.id !== draft.id &&
+          v.seriesId === draft.seriesId &&
+          (v.volumeNumber || "").trim().toLowerCase() === volNum
+      );
+      if (dup) return setError(`“${dup.name}” already uses volume number ${draft.volumeNumber} in this run.`);
+    }
+    const series = catalog.series.find((s) => s.id === draft.seriesId);
+    const title = series ? catalog.titles.find((t) => t.id === series.titleId) : undefined;
+    const smart = [
+      name,
+      title?.name || "",
+      series?.name || "",
+      draft.volumeNumber ? `${title?.name || series?.name || ""} ${draft.volumeNumber}` : "",
+      draft.volumeNumber ? `Volume ${draft.volumeNumber}` : "",
+    ];
+    const withSmart: VolumeDef = {
+      ...draft,
+      name,
+      keywords: [...new Set([...draft.keywords, ...smart.filter(Boolean)])],
+    };
+    try {
+      const arr = catalog.volumes.filter((v) => v.id !== withSmart.id);
+      const idx = catalog.volumes.findIndex((v) => v.id === withSmart.id);
+      if (idx >= 0) arr.splice(idx, 0, withSmart);
+      else arr.push(withSmart);
+      await persist({ ...catalog, volumes: arr });
+      setDraft(null);
+      setNotice(`Saved volume “${withSmart.name}”.`);
+    } catch {
+      setError("Saving failed — volumes need sql/migration-catalog-overhaul.sql run once in Supabase. Check that, then retry.");
+    }
+  };
+
+  const move = async (v: VolumeDef, dir: -1 | 1) => {
+    const siblings = catalog.volumes
+      .filter((x) => x.seriesId === v.seriesId)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    const i = siblings.findIndex((x) => x.id === v.id);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= siblings.length) return;
+    const other = siblings[j];
+    const volumes = catalog.volumes.map((x) => {
+      if (x.id === v.id) return { ...x, sortOrder: other.sortOrder };
+      if (x.id === other.id) return { ...x, sortOrder: v.sortOrder };
+      return x;
+    });
+    await persist({ ...catalog, volumes });
+  };
+
+  const remove = async (v: VolumeDef) => {
+    const count = catalog.issues.filter((i) => i.volumeId === v.id).length;
+    if (!window.confirm(
+      `Delete “${v.name}”? Its ${count} issue(s) move directly under the run (they are not deleted).`
+    )) return;
+    await persist({
+      ...catalog,
+      volumes: catalog.volumes.filter((x) => x.id !== v.id),
+      issues: catalog.issues.map((i) =>
+        i.volumeId === v.id ? { ...i, volumeId: null } : i
+      ),
+    });
+    setDraft(null);
+    setNotice(`Deleted “${v.name}” (issues kept, now direct under the run).`);
+  };
+
+  return (
+    <div>
+      <div className="admin-row-head">
+        <h1 className="display admin-title">Volumes</h1>
+        <button className="dash-save" onClick={() => { setError(""); setDraft({
+          id: tmpId("tmp-vol"), seriesId: catalog.series[0]?.id || "", name: "",
+          volumeNumber: "1", description: "", coverAssetId: null, status: "draft",
+          sortOrder: catalog.volumes.length + 1, keywords: [],
+        }); }}><Plus size={15} /> New volume</button>
+      </div>
+      <p className="admin-sub">
+        Volumes group a run's issues (trade paperbacks, arcs-as-books,
+        manga tankōbon…). Issues without a volume sit directly under their run.
+      </p>
+      {notice && <p className="admin-note">{notice}</p>}
+      {error && <p className="admin-note admin-note-error">{error}</p>}
+      <select className="admin-filter" value={runFilter} onChange={(e) => setRunFilter(e.target.value)} aria-label="Filter volumes by run">
+        <option value="all">All runs</option>
+        {catalog.series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+      </select>
+      <table className="admin-table">
+        <thead><tr><th>Volume</th><th>Run</th><th>Issues</th><th>Order</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          {volumes.map((v) => (
+            <tr key={v.id} onClick={() => { setError(""); setDraft({ ...v }); }}>
+              <td className="cell-strong">{v.name}</td>
+              <td>{catalog.series.find((s) => s.id === v.seriesId)?.name}</td>
+              <td>{catalog.issues.filter((i) => i.volumeId === v.id).length}</td>
+              <td className="cell-actions">
+                <button className="icon-btn" title="Move up" onClick={(e) => { e.stopPropagation(); void move(v, -1); }}><ArrowUp size={14} /></button>
+                <button className="icon-btn" title="Move down" onClick={(e) => { e.stopPropagation(); void move(v, 1); }}><ArrowDown size={14} /></button>
+                <span className="cell-mono">{v.sortOrder}</span>
+              </td>
+              <td><span className={`status-pill s-${v.status}`}>{v.status}</span></td>
+              <td className="cell-actions">
+                <a href={`/volume/${v.id}`} target="_blank" rel="noreferrer" title="Preview public page" onClick={(e) => e.stopPropagation()}>
+                  <Eye size={14} />
+                </a>
+              </td>
+            </tr>
+          ))}
+          {volumes.length === 0 && (
+            <tr><td colSpan={6}>No volumes yet — most runs read fine without them.</td></tr>
+          )}
+        </tbody>
+      </table>
+
+      {draft && (
+        <div className="admin-editor">
+          <div className="admin-row-head">
+            <h1 className="display admin-title">{draft.name || "New volume"}</h1>
+            <div className="admin-btns">
+              <button className="dash-action" onClick={() => setDraft(null)}><X size={14} /> Cancel</button>
+              <button className="dash-save" onClick={() => void save()}><Save size={15} /> Save</button>
+            </div>
+          </div>
+          {error && <p className="admin-note admin-note-error">{error}</p>}
+          <div className="pref-grid">
+            <label className="field">
+              <span className="field-label">Publication run</span>
               <select value={draft.seriesId} onChange={(e) => setDraft({ ...draft, seriesId: e.target.value })}>
-                {seriesList.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                {catalog.series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
             </label>
             <label className="field">
-              <span className="field-label">Issue number</span>
-              <input value={draft.issueNumber} onChange={(e) => setDraft({ ...draft, issueNumber: e.target.value })} />
+              <span className="field-label">Volume name</span>
+              <input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="e.g. Volume 1" />
             </label>
             <label className="field">
-              <span className="field-label">Issue title</span>
-              <input value={draft.issueTitle} onChange={(e) => setDraft({ ...draft, issueTitle: e.target.value })} />
-            </label>
-            <label className="field">
-              <span className="field-label">Publication date</span>
-              <input type="date" value={draft.publicationDate ?? ""} onChange={(e) => setDraft({ ...draft, publicationDate: e.target.value })} />
-            </label>
-            <label className="field">
-              <span className="field-label">Display order</span>
-              <input type="number" value={draft.displayOrder} onChange={(e) => setDraft({ ...draft, displayOrder: Number(e.target.value) })} />
-            </label>
-            <label className="field">
-              <span className="field-label">Page count</span>
-              <input type="number" value={draft.pageCount ?? ""} onChange={(e) => setDraft({ ...draft, pageCount: e.target.value ? Number(e.target.value) : null })} />
+              <span className="field-label">Volume number</span>
+              <input value={draft.volumeNumber || ""} onChange={(e) => setDraft({ ...draft, volumeNumber: e.target.value || null })} placeholder="1" />
             </label>
             <label className="field">
               <span className="field-label">Status</span>
@@ -535,55 +1633,793 @@ function IssuesEditor() {
                 <option value="draft">Draft</option>
                 <option value="published">Published</option>
                 <option value="unpublished">Unpublished</option>
+                <option value="archived">Archived</option>
               </select>
             </label>
             <label className="field">
-              <span className="field-label">Creators (comma-separated)</span>
-              <input
-                value={draft.creatorNames.join(", ")}
-                onChange={(e) => setDraft({ ...draft, creatorNames: e.target.value.split(",").map((c) => c.trim()).filter(Boolean) })}
-              />
+              <span className="field-label">Sort order</span>
+              <input type="number" value={draft.sortOrder} onChange={(e) => setDraft({ ...draft, sortOrder: Number(e.target.value) })} />
             </label>
           </div>
-          <label className="field">
-            <span className="field-label">Google Drive reference (URL or file ID)</span>
-            <input
-              id="drive-ref"
-              value={draft.fileAsset?.externalFileId || ""}
-              onChange={(e) => {
-                const raw = e.target.value;
-                const ref = normalizeDriveRef(raw);
-                const prevName = draft.fileAsset?.originalFilename || "";
-                setDraft({
-                  ...draft,
-                  fileAsset: {
-                    id: draft.fileAsset?.id || "file-" + Date.now(),
-                    externalFileId: ref ? ref.id : raw,
-                    // Never store a URL as the filename; keep a real name if one was set.
-                    originalFilename: /^https?:\/\//i.test(prevName) ? "" : prevName,
-                    mimeType: draft.fileAsset?.mimeType || "application/pdf",
-                  },
-                });
-              }}
-              placeholder="Paste Drive URL or file ID"
-            />
-            <span className="field-hint">
-              {normalizeDriveRef(draft.fileAsset?.externalFileId || "")
-                ? "Valid Drive reference — readers fetch it from Drive (configured proxy if set, otherwise the public download link; share as “Anyone with the link”)."
-                : draft.fileAsset?.externalFileId
-                  ? "That doesn't look like a Drive URL or ID yet — paste the full share link."
-                  : "Enter a valid Drive file URL or ID."}
-            </span>
-          </label>
+          <CoverField
+            label="Volume cover"
+            name={draft.name}
+            value={draft.coverAssetId}
+            onChange={(v) => setDraft({ ...draft, coverAssetId: v })}
+          />
           <label className="field">
             <span className="field-label">Description</span>
-            <textarea value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} rows={2} />
+            <textarea value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} rows={3} />
           </label>
+          <KeywordEditor
+            label="Keywords (search)"
+            value={draft.keywords}
+            onChange={(next) => setDraft({ ...draft, keywords: next })}
+            suggestions={[
+              draft.name,
+              catalog.series.find((s) => s.id === draft.seriesId)?.name || "",
+              draft.volumeNumber ? `Volume ${draft.volumeNumber}` : "",
+            ].filter(Boolean)}
+            registry={catalog.keywords.map((k) => k.name)}
+          />
+          <div className="admin-btns" style={{ marginTop: 14 }}>
+            <button className="dash-action danger" onClick={() => void remove(draft)}>
+              <Trash2 size={14} /> Delete this volume…
+            </button>
+          </div>
         </div>
       )}
     </div>
   );
 }
+
+/* ---------------- Genres manager ---------------- */
+
+function GenresManager() {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => { getCatalog().then(setCatalog); }, []);
+  if (!catalog) return <div className="page-loading">Loading…</div>;
+
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] }
+    );
+    setCatalog(await getCatalog());
+  };
+
+  const add = async () => {
+    const n = name.trim();
+    if (!n) return;
+    if (catalog.genres.some((g) => g.name.toLowerCase() === n.toLowerCase())) {
+      setError(`Genre “${n}” already exists.`);
+      return;
+    }
+    await persist({ ...catalog, genres: [...catalog.genres, { id: tmpId("tmp-genre"), name: n }] });
+    setName("");
+    setNotice(`Added genre “${n}”.`);
+  };
+
+  const remove = async (id: string) => {
+    const g = catalog.genres.find((x) => x.id === id);
+    if (!g) return;
+    if (!window.confirm(`Delete genre “${g.name}”? It will be removed from all titles and issues.`)) return;
+    await persist({
+      ...catalog,
+      genres: catalog.genres.filter((x) => x.id !== id),
+      titles: catalog.titles.map((t) => ({ ...t, genreIds: t.genreIds.filter((x) => x !== id) })),
+      issues: catalog.issues.map((i) => ({ ...i, genreIds: i.genreIds.filter((x) => x !== id) })),
+    });
+    setNotice(`Deleted genre “${g.name}”.`);
+  };
+
+  return (
+    <div>
+      <h1 className="display admin-title">Genres</h1>
+      <p className="admin-sub">The functional taxonomy readers browse by. Counts are real catalog records.</p>
+      {notice && <p className="admin-note">{notice}</p>}
+      {error && <p className="admin-note admin-note-error">{error}</p>}
+      <div className="kw-add-row" style={{ marginBottom: 16 }}>
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="New genre…" onKeyDown={(e) => e.key === "Enter" && void add()} aria-label="New genre name" />
+        <button className="dash-save" onClick={() => void add()} disabled={!name.trim()}><Plus size={14} /> Add genre</button>
+      </div>
+      <table className="admin-table">
+        <thead><tr><th>Genre</th><th>Titles</th><th>Issues</th><th></th></tr></thead>
+        <tbody>
+          {catalog.genres.map((g) => (
+            <tr key={g.id}>
+              <td className="cell-strong">{g.name}</td>
+              <td>{catalog.titles.filter((t) => t.genreIds.includes(g.id)).length}</td>
+              <td>{catalog.issues.filter((i) => i.genreIds.includes(g.id)).length}</td>
+              <td className="cell-actions">
+                <button className="icon-btn" title={`Delete ${g.name}`} onClick={() => void remove(g.id)}>
+                  <Trash2 size={14} />
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/* ---------------- Keywords manager ---------------- */
+
+function KeywordsManager() {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [query, setQuery] = useState("");
+  const [newName, setNewName] = useState("");
+  const [renameTarget, setRenameTarget] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => { getCatalog().then(setCatalog); }, []);
+  if (!catalog) return <div className="page-loading">Loading…</div>;
+
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] }
+    );
+    setCatalog(await getCatalog());
+  };
+
+  // Registry = stored keywords ∪ names actually used on entities.
+  const universe = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const k of catalog.keywords) names.set(slugifyKeyword(k.name), k.name);
+    for (const list of [catalog.titles, catalog.series, catalog.volumes, catalog.issues]) {
+      for (const e of list) {
+        for (const n of e.keywords) {
+          const slug = slugifyKeyword(n);
+          if (!names.has(slug)) names.set(slug, n);
+        }
+      }
+    }
+    const usage = keywordUsageCounts([
+      catalog.titles,
+      catalog.series,
+      catalog.volumes,
+      catalog.issues,
+    ]);
+    return [...names.values()]
+      .map((name) => ({ name, slug: slugifyKeyword(name), count: usage.get(name) || 0 }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [catalog]);
+
+  const q = query.trim().toLowerCase();
+  const visible = q ? universe.filter((u) => u.name.toLowerCase().includes(q)) : universe;
+
+  const mapEverywhere = (from: string, to: string | null) => {
+    const swap = (arr: string[]) =>
+      to === null
+        ? arr.filter((k) => k.toLowerCase() !== from.toLowerCase())
+        : arr.map((k) => (k.toLowerCase() === from.toLowerCase() ? to : k));
+    return {
+      ...catalog,
+      keywords: catalog.keywords
+        .filter((k) => !(to === null && k.name.toLowerCase() === from.toLowerCase()))
+        .map((k) =>
+          to !== null && k.name.toLowerCase() === from.toLowerCase()
+            ? { ...k, name: to, slug: slugifyText(to) }
+            : k
+        ),
+      titles: catalog.titles.map((t) => ({ ...t, keywords: swap(t.keywords) })),
+      series: catalog.series.map((s) => ({ ...s, keywords: swap(s.keywords) })),
+      volumes: catalog.volumes.map((v) => ({ ...v, keywords: swap(v.keywords) })),
+      issues: catalog.issues.map((i) => ({ ...i, keywords: swap(i.keywords) })),
+    } as Catalog;
+  };
+
+  const addKeyword = async () => {
+    const n = newName.trim().replace(/\s+/g, " ");
+    if (!n) return;
+    if (universe.some((u) => u.slug === slugifyKeyword(n))) {
+      setNotice(`“${n}” already exists (keywords are deduped by slug).`);
+      return;
+    }
+    await persist({
+      ...catalog,
+      keywords: [...catalog.keywords, { id: tmpId("tmp-kw"), name: n, slug: slugifyText(n) }],
+    });
+    setNewName("");
+    setNotice(`Added keyword “${n}”. Assign it from any editor to keep it in the registry.`);
+  };
+
+  return (
+    <div>
+      <h1 className="display admin-title">Keywords</h1>
+      <p className="admin-sub">
+        One shared registry powers search across titles, runs, volumes and
+        issues. Smart keywords are generated automatically from each
+        record's metadata; usage counts are live.
+      </p>
+      {notice && <p className="admin-note">{notice}</p>}
+      <div className="kw-add-row" style={{ marginBottom: 10 }}>
+        <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter keywords…" aria-label="Filter keywords" />
+      </div>
+      <div className="kw-add-row" style={{ marginBottom: 18 }}>
+        <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="New keyword…" onKeyDown={(e) => e.key === "Enter" && void addKeyword()} aria-label="New keyword" />
+        <button className="dash-save" onClick={() => void addKeyword()} disabled={!newName.trim()}>
+          <Plus size={14} /> Add keyword
+        </button>
+      </div>
+      <table className="admin-table">
+        <thead><tr><th>Keyword</th><th>Slug</th><th>Used on</th><th></th></tr></thead>
+        <tbody>
+          {visible.map((u) => (
+            <tr key={u.slug}>
+              <td className="cell-strong">
+                {renameTarget === u.slug ? (
+                  <input
+                    value={renameText}
+                    autoFocus
+                    onChange={(e) => setRenameText(e.target.value)}
+                    onKeyDown={async (e) => {
+                      if (e.key === "Enter") {
+                        const to = renameText.trim();
+                        setRenameTarget(null);
+                        if (to && to.toLowerCase() !== u.name.toLowerCase()) {
+                          await persist(mapEverywhere(u.name, to));
+                          setNotice(`Renamed “${u.name}” → “${to}” everywhere.`);
+                        }
+                      }
+                      if (e.key === "Escape") setRenameTarget(null);
+                    }}
+                    aria-label="New keyword name"
+                  />
+                ) : (
+                  u.name
+                )}
+              </td>
+              <td className="cell-mono">{u.slug}</td>
+              <td>{u.count} record{u.count === 1 ? "" : "s"}</td>
+              <td className="cell-actions">
+                <button
+                  className="icon-btn"
+                  title="Rename everywhere"
+                  onClick={() => { setRenameTarget(u.slug); setRenameText(u.name); }}
+                >
+                  <Save size={14} />
+                </button>
+                <button
+                  className="icon-btn"
+                  title="Delete everywhere"
+                  onClick={async () => {
+                    if (!window.confirm(`Remove keyword “${u.name}” from all records?`)) return;
+                    await persist(mapEverywhere(u.name, null));
+                    setNotice(`Removed keyword “${u.name}”.`);
+                  }}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </td>
+            </tr>
+          ))}
+          {visible.length === 0 && (
+            <tr><td colSpan={4}>No keywords match — or none exist yet. Smart keywords appear automatically when records are saved.</td></tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/* ---------------- Content tree ---------------- */
+
+function ContentTree({ go }: { go: (t: Tab) => void }) {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [query, setQuery] = useState("");
+
+  useEffect(() => {
+    getCatalog().then((c) => {
+      setCatalog(c);
+      const open = new Set<string>();
+      for (const p of c.publishers) open.add(`pub:${p.id}`);
+      for (const t of c.titles) open.add(`title:${t.id}`);
+      setExpanded(open);
+    });
+  }, []);
+  if (!catalog) return <div className="page-loading">Growing the tree…</div>;
+
+  const q = query.trim().toLowerCase();
+  const hit = (label: string) => !q || label.toLowerCase().includes(q);
+
+  const toggle = (key: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
+  const edit = (tab: Tab, kind: FocusKind, id: string) => {
+    setFocus(tab, kind, id);
+    go(tab);
+  };
+
+  const Warn = ({ children }: { children: string }) => (
+    <span className="tree-warn"><AlertTriangle size={11} /> {children}</span>
+  );
+
+  const renderIssues = (issues: IssueDef[], indentKey: string) =>
+    issues.map((i) => (
+      <div key={`${indentKey}-${i.id}`} className="tree-row tree-row-leaf" style={{ paddingLeft: 64 }}>
+        <span className="tree-label">#{i.issueNumber} {i.issueTitle}</span>
+        <span className={`status-pill s-${i.status}`}>{i.status}</span>
+        {!i.coverAssetId && <Warn>No cover</Warn>}
+        {!i.fileAsset?.externalFileId && <Warn>No file</Warn>}
+        <button className="icon-btn" title="Edit issue" onClick={() => edit("issues", "issue", i.id)}>
+          <Eye size={13} />
+        </button>
+      </div>
+    ));
+
+  const renderRun = (s: SeriesDef) => {
+    const vols = catalog.volumes
+      .filter((v) => v.seriesId === s.id)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    const direct = catalog.issues
+      .filter((i) => i.seriesId === s.id && !i.volumeId)
+      .sort((a, b) => a.displayOrder - b.displayOrder);
+    const issueHit =
+      hit(s.name) ||
+      vols.some((v) => hit(v.name) || catalog.issues.some((i) => i.volumeId === v.id && hit(`#${i.issueNumber} ${i.issueTitle}`))) ||
+      direct.some((i) => hit(`#${i.issueNumber} ${i.issueTitle}`));
+    if (q && !issueHit) return null;
+    const open = expanded.has(`run:${s.id}`) || !!q;
+    const count = catalog.issues.filter((i) => i.seriesId === s.id).length;
+    return (
+      <div key={s.id}>
+        <div className="tree-row" style={{ paddingLeft: 36 }}>
+          <button className="icon-btn" onClick={() => toggle(`run:${s.id}`)} aria-label={`Toggle ${s.name}`}>
+            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </button>
+          <span className="tree-label">{s.name}</span>
+          <span className="tree-count">{count} issue{count === 1 ? "" : "s"} · {vols.length} vol</span>
+          {!s.coverAssetId && <Warn>No cover</Warn>}
+          <span className={`status-pill s-${s.status}`}>{s.status}</span>
+          <button className="icon-btn" title="Edit run" onClick={() => edit("series", "series", s.id)}>
+            <Eye size={13} />
+          </button>
+        </div>
+        {open && (
+          <>
+            {vols.map((v) => {
+              const vIssues = catalog.issues
+                .filter((i) => i.volumeId === v.id)
+                .sort((a, b) => a.displayOrder - b.displayOrder);
+              if (q && !hit(v.name) && !vIssues.some((i) => hit(`#${i.issueNumber} ${i.issueTitle}`))) return null;
+              return (
+                <div key={v.id}>
+                  <div className="tree-row" style={{ paddingLeft: 52 }}>
+                    <span className="tree-label">{v.name}</span>
+                    <span className="tree-count">{vIssues.length}</span>
+                    {!v.coverAssetId && <Warn>No cover</Warn>}
+                    <span className={`status-pill s-${v.status}`}>{v.status}</span>
+                    <button className="icon-btn" title="Edit volume" onClick={() => edit("volumes", "volume", v.id)}>
+                      <Eye size={13} />
+                    </button>
+                  </div>
+                  {renderIssues(vIssues, `vol-${v.id}`)}
+                </div>
+              );
+            })}
+            {direct.length > 0 && (
+              <>
+                <div className="tree-row tree-row-leaf" style={{ paddingLeft: 52 }}>
+                  <span className="tree-label tree-dim">Direct issues (no volume)</span>
+                </div>
+                {renderIssues(direct, `run-${s.id}`)}
+              </>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const renderTitle = (t: TitleDef) => {
+    const runs = catalog.series.filter((s) => s.titleId === t.id);
+    if (q && !hit(t.name) && !runs.some((s) => hit(s.name))) return null;
+    const open = expanded.has(`title:${t.id}`) || !!q;
+    return (
+      <div key={t.id}>
+        <div className="tree-row" style={{ paddingLeft: 20 }}>
+          <button className="icon-btn" onClick={() => toggle(`title:${t.id}`)} aria-label={`Toggle ${t.name}`}>
+            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </button>
+          <span className="tree-label tree-strong">{t.name}</span>
+          <span className="tree-count">{runs.length} run{runs.length === 1 ? "" : "s"}</span>
+          {!t.coverAssetId && <Warn>No cover</Warn>}
+          <span className={`status-pill s-${t.status}`}>{t.status}</span>
+          <button className="icon-btn" title="Edit title" onClick={() => edit("titles", "title", t.id)}>
+            <Eye size={13} />
+          </button>
+        </div>
+        {open && runs.map(renderRun)}
+      </div>
+    );
+  };
+
+  const titlesWithoutPublisher = catalog.titles.filter((t) => !t.primaryPublisherId);
+  const publishersWithOrphans = catalog.publishers.filter(
+    (p) =>
+      catalog.titles.some((t) => t.primaryPublisherId === p.id) ||
+      catalog.series.some((s) => s.publisherId === p.id)
+  );
+
+  return (
+    <div>
+      <h1 className="display admin-title">Content tree</h1>
+      <p className="admin-sub">
+        The whole catalog as one hierarchy. Warnings mark missing covers and
+        unlinked Drive files; the eye opens the editor for that record.
+      </p>
+      <div className="kw-add-row" style={{ marginBottom: 14 }}>
+        <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter the tree…" aria-label="Filter content tree" />
+        {q && (
+          <button className="dash-action" onClick={() => setQuery("")}>Clear</button>
+        )}
+      </div>
+      <div className="content-tree">
+        {publishersWithOrphans.map((p) => {
+          const titles = catalog.titles.filter((t) => t.primaryPublisherId === p.id);
+          const pubRunsOnly = catalog.series.filter(
+            (s) => s.publisherId === p.id && !titles.some((t) => t.id === s.titleId)
+          );
+          if (q && !hit(p.name) && !titles.some((t) => hit(t.name))) return null;
+          const open = expanded.has(`pub:${p.id}`) || !!q;
+          return (
+            <div key={p.id}>
+              <div className="tree-row tree-row-pub">
+                <button className="icon-btn" onClick={() => toggle(`pub:${p.id}`)} aria-label={`Toggle ${p.name}`}>
+                  {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                </button>
+                <Building2 size={15} />
+                <span className="tree-label tree-strong">{p.name}</span>
+                <span className="tree-count">{titles.length} title{titles.length === 1 ? "" : "s"}</span>
+              </div>
+              {open && (
+                <>
+                  {titles.map(renderTitle)}
+                  {pubRunsOnly.map(renderRun)}
+                </>
+              )}
+            </div>
+          );
+        })}
+        {titlesWithoutPublisher.length > 0 && (
+          <div>
+            <div className="tree-row tree-row-pub">
+              <span className="tree-label tree-dim">No publisher assigned</span>
+              {titlesWithoutPublisher.some((t) => !t.coverAssetId) && <Warn>Missing covers</Warn>}
+            </div>
+            {titlesWithoutPublisher.map(renderTitle)}
+          </div>
+        )}
+        {catalog.titles.length === 0 && (
+          <p className="admin-note">The catalog is empty — add a publisher, then a main title.</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Bulk CSV import ---------------- */
+
+interface ImportRow {
+  line: number;
+  issueNumber: string;
+  issueTitle: string;
+  publicationDate: string;
+  pageCount: string;
+  description: string;
+  keywords: string[];
+  coverUrl: string;
+  driveId: string;
+  creators: string[];
+  errors: string[];
+}
+
+function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  const src = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') { field += '"'; i++; }
+        else inQuotes = false;
+      } else field += ch;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field); field = "";
+    } else if (ch === "\n") {
+      row.push(field); field = "";
+      rows.push(row); row = [];
+    } else field += ch;
+  }
+  if (field.length || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((c) => c.trim().length > 0));
+}
+
+function BulkImport() {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  const [runId, setRunId] = useState("");
+  const [volumeId, setVolumeId] = useState("");
+  const [status, setStatus] = useState("draft");
+  const [csvText, setCsvText] = useState("");
+  const [rows, setRows] = useState<ImportRow[] | null>(null);
+  const [report, setReport] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    getCatalog().then((c) => {
+      setCatalog(c);
+      if (c.series[0]) setRunId(c.series[0].id);
+    });
+  }, []);
+  if (!catalog) return <div className="page-loading">Loading…</div>;
+
+  const volumesForRun = catalog.volumes.filter((v) => v.seriesId === runId);
+
+  const validate = () => {
+    setReport("");
+    const trimmed = csvText.trim();
+    if (!trimmed) { setReport("Paste CSV content or choose a .csv file first."); return; }
+    const parsed = parseCsv(trimmed);
+    if (parsed.length < 2) { setReport("The CSV needs a header row plus at least one data row."); return; }
+    const headers = parsed[0].map((h) => slugifyKeyword(h));
+    const col = (...aliases: string[]) => {
+      for (const a of aliases) {
+        const idx = headers.indexOf(slugifyKeyword(a));
+        if (idx >= 0) return idx;
+      }
+      return -1;
+    };
+    const cNum = col("issueNumber", "number", "issue", "issueNo", "#");
+    const cTitle = col("issueTitle", "title", "name");
+    const cDate = col("publicationDate", "date", "published");
+    const cPages = col("pageCount", "pages", "pagecount");
+    const cDesc = col("description", "desc", "summary");
+    const cKw = col("keywords", "keyword", "tags");
+    const cCover = col("coverUrl", "cover", "image", "coverImage");
+    const cDrive = col("driveRef", "drive", "driveId", "driveUrl", "fileId", "url");
+    const cCreators = col("creators", "creator", "authors", "credits");
+    if (cNum < 0) {
+      setReport("Missing required column: issueNumber (aliases: number, issue). Nothing imported.");
+      return;
+    }
+    const existingNums = new Set(
+      catalog.issues
+        .filter((i) => i.seriesId === runId && (i.volumeId || null) === (volumeId || null))
+        .map((i) => i.issueNumber.trim().toLowerCase())
+    );
+    const seenInFile = new Set<string>();
+    const out: ImportRow[] = parsed.slice(1).map((cells, idx) => {
+      const get = (c: number) => (c >= 0 ? (cells[c] || "").trim() : "");
+      const errors: string[] = [];
+      const issueNumber = get(cNum);
+      const publicationDate = get(cDate);
+      const pageCount = get(cPages);
+      const driveRaw = get(cDrive);
+      let driveId = "";
+      if (!issueNumber) errors.push("Missing issue number");
+      const key = issueNumber.toLowerCase();
+      if (issueNumber && existingNums.has(key)) errors.push("Already exists in this run/volume");
+      if (issueNumber && seenInFile.has(key)) errors.push("Duplicate in this CSV");
+      if (issueNumber) seenInFile.add(key);
+      if (publicationDate && !/^\d{4}-\d{2}-\d{2}$/.test(publicationDate)) errors.push("Date must be YYYY-MM-DD");
+      if (pageCount && (!/^\d+$/.test(pageCount) || Number(pageCount) <= 0)) errors.push("Page count must be a positive number");
+      if (driveRaw) {
+        const ref = normalizeDriveRef(driveRaw);
+        if (!ref) errors.push("Drive reference isn't a valid URL/ID");
+        else driveId = ref.id;
+      }
+      const coverUrl = get(cCover);
+      if (coverUrl && !/^(https?:|data:image)/i.test(coverUrl)) errors.push("Cover must be an http(s) URL");
+      return {
+        line: idx + 2,
+        issueNumber,
+        issueTitle: get(cTitle),
+        publicationDate,
+        pageCount,
+        description: get(cDesc),
+        keywords: get(cKw) ? get(cKw).split(";").map((s) => s.trim()).filter(Boolean) : [],
+        coverUrl,
+        driveId,
+        creators: get(cCreators) ? get(cCreators).split(";").map((s) => s.trim()).filter(Boolean) : [],
+        errors,
+      };
+    });
+    setRows(out);
+  };
+
+  const doImport = async () => {
+    if (!rows || !runId) return;
+    const good = rows.filter((r) => r.errors.length === 0);
+    if (!good.length) return;
+    setBusy(true);
+    try {
+      const series = catalog.series.find((s) => s.id === runId);
+      const title = series ? catalog.titles.find((t) => t.id === series.titleId) : undefined;
+      const volume = volumeId ? catalog.volumes.find((v) => v.id === volumeId) : undefined;
+      const maxOrder = catalog.issues
+        .filter((i) => i.seriesId === runId)
+        .reduce((m, i) => Math.max(m, i.displayOrder || 0), 0);
+      const created: IssueDef[] = good.map((r, idx) => {
+        const smart = generateIssueKeywords({
+          titleName: title?.name || "",
+          seriesName: series?.name || "",
+          startYear: series?.startYear ?? undefined,
+          volumeName: volume?.name,
+          issueNumber: r.issueNumber,
+          issueTitle: r.issueTitle,
+          creatorNames: r.creators,
+        });
+        const mime = r.driveId
+          ? /pdf$/i.test(r.issueTitle) ? "application/pdf" : "application/octet-stream"
+          : "";
+        return {
+          id: tmpId("tmp-issue"),
+          seriesId: runId,
+          volumeId: volumeId || null,
+          issueNumber: r.issueNumber,
+          issueTitle: r.issueTitle,
+          publicationDate: r.publicationDate || null,
+          displayOrder: maxOrder + idx + 1,
+          description: r.description,
+          pageCount: r.pageCount ? Number(r.pageCount) : null,
+          coverAssetId: r.coverUrl || null,
+          status,
+          genreIds: [],
+          keywords: [...new Set([...r.keywords, ...smart])],
+          characterNames: [],
+          creatorNames: r.creators,
+          storyArcs: [],
+          fileAsset: r.driveId
+            ? {
+                id: tmpId("file"),
+                externalFileId: r.driveId,
+                originalFilename: r.issueTitle || `${series?.name || "issue"} #${r.issueNumber}`,
+                mimeType: mime || "application/octet-stream",
+              }
+            : null,
+        };
+      });
+      await saveCatalog(
+        { ...catalog, issues: [...catalog.issues, ...created] } as unknown as Awaited<
+          ReturnType<typeof getCatalog>
+        > & { coverAssets: [] }
+      );
+      const bad = rows.length - good.length;
+      setReport(
+        `Imported ${created.length} issue(s) as “${status}”. ${bad > 0 ? `${bad} row(s) were skipped — see the error column below.` : "No rows skipped."}`
+      );
+      setRows(null);
+      setCsvText("");
+      setCatalog(await getCatalog());
+    } catch {
+      setReport("Import failed while saving — check the Supabase setup/migration, then retry. Nothing was silently half-imported from this preview.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const goodCount = rows?.filter((r) => r.errors.length === 0).length || 0;
+
+  return (
+    <div>
+      <div className="admin-row-head">
+        <h1 className="display admin-title">Bulk import issues (CSV)</h1>
+      </div>
+      <p className="admin-sub">
+        Columns (header row required): <code>issueNumber</code> (required),{" "}
+        <code>issueTitle</code>, <code>publicationDate</code> (YYYY-MM-DD),{" "}
+        <code>pageCount</code>, <code>description</code>,{" "}
+        <code>keywords</code> (separated by ;), <code>coverUrl</code>,{" "}
+        <code>creators</code> (separated by ;), <code>driveRef</code>{" "}
+        (Drive URL or file ID). Preview first — rows with errors are
+        listed and never imported blindly.
+      </p>
+
+      <div className="pref-grid">
+        <label className="field">
+          <span className="field-label">Publication run</span>
+          <select value={runId} onChange={(e) => { setRunId(e.target.value); setVolumeId(""); setRows(null); }}>
+            {catalog.series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">Volume (optional)</span>
+          <select value={volumeId} onChange={(e) => { setVolumeId(e.target.value); setRows(null); }}>
+            <option value="">— Directly under the run —</option>
+            {volumesForRun.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">New issues as</span>
+          <select value={status} onChange={(e) => setStatus(e.target.value)}>
+            <option value="draft">Draft</option>
+            <option value="published">Published</option>
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">CSV file</span>
+          <input
+            type="file"
+            accept=".csv,text/csv"
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              if (f) setCsvText(await f.text());
+            }}
+          />
+        </label>
+      </div>
+
+      <label className="field">
+        <span className="field-label">CSV content</span>
+        <textarea
+          value={csvText}
+          onChange={(e) => setCsvText(e.target.value)}
+          rows={8}
+          placeholder={"issueNumber,issueTitle,publicationDate,pageCount,keywords,driveRef\n1,Empire Falls,2015-05-06,32,Battleworld; Doom,https://drive.google.com/file/d/…"}
+          className="cell-mono"
+        />
+      </label>
+
+      <div className="admin-btns" style={{ margin: "12px 0" }}>
+        <button className="dash-action" onClick={validate} disabled={!csvText.trim()}>
+          <Check size={14} /> Validate &amp; preview
+        </button>
+        {rows && goodCount > 0 && (
+          <button className="dash-save" onClick={() => void doImport()} disabled={busy || !runId}>
+            <Upload size={14} /> {busy ? "Importing…" : `Import ${goodCount} valid issue(s)`}
+          </button>
+        )}
+      </div>
+      {report && <p className="admin-note">{report}</p>}
+
+      {rows && (
+        <table className="admin-table bulk-table">
+          <thead><tr><th>Line</th><th>#</th><th>Title</th><th>Date</th><th>Pages</th><th>Drive</th><th>Result</th></tr></thead>
+          <tbody>
+            {rows.slice(0, 100).map((r) => (
+              <tr key={r.line}>
+                <td className="cell-mono">{r.line}</td>
+                <td className="cell-strong">{r.issueNumber || "—"}</td>
+                <td>{r.issueTitle}</td>
+                <td>{r.publicationDate || "—"}</td>
+                <td>{r.pageCount || "—"}</td>
+                <td>{r.driveId ? "✓" : "—"}</td>
+                <td>
+                  {r.errors.length === 0 ? (
+                    <span className="status-pill s-published">ready</span>
+                  ) : (
+                    <span className="field-hint field-error">{r.errors.join("; ")}</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {rows && rows.length > 100 && (
+        <p className="field-hint">Showing the first 100 of {rows.length} rows — all valid rows import.</p>
+      )}
+    </div>
+  );
+}
+
 
 /* ---------------- Users manager ---------------- */
 
@@ -679,6 +2515,8 @@ function DriveManager() {
   const [newSeries, setNewSeries] = useState("");
   const [newIssueNum, setNewIssueNum] = useState("");
   const [newIssueTitle, setNewIssueTitle] = useState("");
+  const [newPublisher, setNewPublisher] = useState("");
+  const [newVolume, setNewVolume] = useState("");
 
   useEffect(() => {
     getCatalog().then(setCatalog);
@@ -795,6 +2633,20 @@ function DriveManager() {
     try {
       const now = Date.now();
       const titles = [...catalog.titles];
+      const publishers = [...catalog.publishers];
+      let publisherId: string | null =
+        publishers.find(
+          (p) => p.name.toLowerCase() === newPublisher.trim().toLowerCase() && newPublisher.trim()
+        )?.id || null;
+      if (!publisherId && newPublisher.trim()) {
+        publisherId = tmpId("tmp-pub");
+        publishers.push({
+          id: publisherId,
+          slug: slugifyText(newPublisher),
+          name: newPublisher.trim(),
+          description: "",
+        });
+      }
       let title = titles.find(
         (t) => t.name.toLowerCase() === titleName.toLowerCase()
       );
@@ -806,16 +2658,31 @@ function DriveManager() {
           id: "tmp-title-" + now,
           slug,
           name: titleName,
+          altTitle: "",
           description: "",
           synopsis: "",
           franchiseId: catalog.franchises[0]?.id || null,
-          primaryPublisherId: catalog.publishers[0]?.id || null,
+          primaryPublisherId: publisherId || catalog.publishers[0]?.id || null,
           coverAssetId: null,
+          bannerUrl: null,
+          language: "en",
           status: "published",
           featured: false,
+          sortOrder: 0,
           genreIds: [],
+          keywords: generateTitleKeywords({
+            name: titleName,
+            publisherName:
+              publishers.find((p) => p.id === (publisherId || catalog.publishers[0]?.id))?.name,
+          }),
+          characterNames: [],
+          creatorNames: [],
         };
         titles.push(title);
+      } else if (publisherId && !title.primaryPublisherId) {
+        title = { ...title, primaryPublisherId: publisherId };
+        const ti = titles.findIndex((t) => t.id === title!.id);
+        titles[ti] = title;
       }
       const seriesArr = [...catalog.series];
       let series = seriesArr.find(
@@ -831,18 +2698,52 @@ function DriveManager() {
           volumeNumber: null,
           startYear: null,
           endYear: null,
-          publisherId: null,
-          format: "",
+          publisherId: publisherId,
+          imprint: "",
+          format: "ongoing",
           description: "",
           coverAssetId: null,
           status: "published",
           sortOrder: seriesArr.filter((x) => x.titleId === title!.id).length + 1,
+          keywords: generateSeriesKeywords({
+            titleName,
+            seriesName: seriesVal,
+            publisherName:
+              publishers.find((p) => p.id === publisherId)?.name ||
+              publishers.find((p) => p.id === title!.primaryPublisherId)?.name,
+          }),
         };
         seriesArr.push(series);
       }
-      const issue = {
+      const volumesArr = [...catalog.volumes];
+      let volumeId: string | null = null;
+      const volumeName = newVolume.trim();
+      if (volumeName) {
+        let vol = volumesArr.find(
+          (v) =>
+            v.seriesId === series!.id &&
+            v.name.toLowerCase() === volumeName.toLowerCase()
+        );
+        if (!vol) {
+          vol = {
+            id: tmpId("tmp-vol"),
+            seriesId: series!.id,
+            name: volumeName,
+            volumeNumber: null,
+            description: "",
+            coverAssetId: null,
+            status: "published",
+            sortOrder: volumesArr.filter((v) => v.seriesId === series!.id).length + 1,
+            keywords: [volumeName, titleName, seriesVal],
+          };
+          volumesArr.push(vol);
+        }
+        volumeId = vol.id;
+      }
+      const issue: IssueDef = {
         id: "tmp-issue-" + now,
         seriesId: series.id,
+        volumeId,
         issueNumber: num,
         issueTitle: newIssueTitle.trim(),
         publicationDate: null,
@@ -853,7 +2754,16 @@ function DriveManager() {
         coverAssetId: null,
         status: "published",
         genreIds: [] as string[],
+        keywords: generateIssueKeywords({
+          titleName,
+          seriesName: seriesVal,
+          issueNumber: num,
+          issueTitle: newIssueTitle.trim(),
+          volumeName: volumeName || undefined,
+        }),
+        characterNames: [] as string[],
         creatorNames: [] as string[],
+        storyArcs: [] as string[],
         fileAsset: {
           id: "file-" + now,
           externalFileId: validId,
@@ -864,8 +2774,10 @@ function DriveManager() {
       };
       await persist({
         ...catalog,
+        publishers,
         titles,
         series: seriesArr,
+        volumes: volumesArr,
         issues: [...catalog.issues, issue],
       });
       setVerdict(
@@ -1030,6 +2942,34 @@ function DriveManager() {
                   onChange={(e) => setNewIssueTitle(e.target.value)}
                   placeholder="e.g. The Tomorrow Soldier"
                 />
+              </label>
+              <label className="field">
+                <span className="field-label">Publisher (optional)</span>
+                <input
+                  list="drive-publisher-options"
+                  value={newPublisher}
+                  onChange={(e) => setNewPublisher(e.target.value)}
+                  placeholder="e.g. Marvel — created if new"
+                />
+                <datalist id="drive-publisher-options">
+                  {(catalog?.publishers || []).map((p) => (
+                    <option key={p.id} value={p.name} />
+                  ))}
+                </datalist>
+              </label>
+              <label className="field">
+                <span className="field-label">Volume (optional)</span>
+                <input
+                  list="drive-volume-options"
+                  value={newVolume}
+                  onChange={(e) => setNewVolume(e.target.value)}
+                  placeholder="e.g. Volume 1 — blank = direct under run"
+                />
+                <datalist id="drive-volume-options">
+                  {(catalog?.volumes || []).map((v) => (
+                    <option key={v.id} value={v.name} />
+                  ))}
+                </datalist>
               </label>
             </div>
             <div className="drive-check-row drive-link-row">

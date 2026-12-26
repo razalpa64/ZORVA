@@ -376,6 +376,39 @@ export default function Home() {
           </Section>
         )}
 
+        {(() => {
+          const usedPubIds = new Set<string>();
+          for (const t of publishedTitles) if (t.primaryPublisherId) usedPubIds.add(t.primaryPublisherId);
+          for (const sr of catalog.series) if (sr.publisherId) usedPubIds.add(sr.publisherId);
+          const pubs = catalog.publishers.filter((p) => usedPubIds.has(p.id));
+          if (pubs.length === 0) return null;
+          return (
+            <Section index={nextSec()} title="Browse by publisher" serif="the imprints behind the shelf">
+              <div className="publisher-strip">
+                {pubs.map((p) => {
+                  const titleCount = publishedTitles.filter(
+                    (t) =>
+                      t.primaryPublisherId === p.id ||
+                      catalog.series.some((sr) => sr.titleId === t.id && sr.publisherId === p.id)
+                  ).length;
+                  return (
+                    <button
+                      key={p.id}
+                      className="publisher-chip-card"
+                      onClick={() => navigate(`/publisher/${p.id}`)}
+                    >
+                      <span className="publisher-chip-name">{p.name}</span>
+                      <span className="publisher-chip-count">
+                        {titleCount} main title{titleCount === 1 ? "" : "s"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </Section>
+          );
+        })()}
+
         {user && favTitles.length > 0 && (
           <Section index={nextSec()} title="Your collection" serif="the keepers">
             <div className="home-row">
@@ -498,7 +531,7 @@ export function CoverImage({
   // Real covers resolve to a public https URL (see data.ts mapper).
   // Anything else renders a designed placeholder with the real title —
   // never a broken image, never someone else's artwork.
-  const isUrl = typeof titleId === "string" && /^https?:\/\//i.test(titleId);
+  const isUrl = typeof titleId === "string" && /^(https?:|data:image)/i.test(titleId);
   const hue = (titleId || name).split("").reduce((a, c) => a + c.charCodeAt(0), 0);
   const c1 = `hsl(${(hue * 7) % 60 + 18}, 42%, 34%)`;
   const c2 = `hsl(${(hue * 13) % 60 + 8}, 46%, 20%)`;

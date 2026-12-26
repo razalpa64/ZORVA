@@ -19,6 +19,7 @@ import Register from "./pages/Register";
 import Onboarding from "./pages/Onboarding";
 import Home from "./pages/Home";
 import TitleDetail from "./pages/TitleDetail";
+import { PublisherPage, RunPage, VolumePage } from "./pages/CatalogHierarchy";
 import CatalogReader from "./pages/CatalogReader";
 import LocalReader from "./pages/LocalReader";
 import Library, { GenrePage } from "./pages/Library";
@@ -177,6 +178,36 @@ function AppRoutes() {
             <Shell prefs={prefs}>
               <Routed>
                 <TitleDetail />
+              </Routed>
+            </Shell>
+          }
+        />
+        <Route
+          path="/publisher/:publisherId"
+          element={
+            <Shell prefs={prefs}>
+              <Routed>
+                <PublisherPage />
+              </Routed>
+            </Shell>
+          }
+        />
+        <Route
+          path="/run/:seriesId"
+          element={
+            <Shell prefs={prefs}>
+              <Routed>
+                <RunPage />
+              </Routed>
+            </Shell>
+          }
+        />
+        <Route
+          path="/volume/:volumeId"
+          element={
+            <Shell prefs={prefs}>
+              <Routed>
+                <VolumePage />
               </Routed>
             </Shell>
           }

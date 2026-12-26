@@ -248,7 +248,9 @@ export interface GenreDef {
 }
 export interface PublisherDef {
   id: string;
+  slug: string;
   name: string;
+  description: string;
 }
 export interface FranchiseDef {
   id: string;
@@ -259,19 +261,43 @@ export interface CoverAsset {
   storagePath: string;
   label?: string;
 }
+export interface KeywordDef {
+  id: string;
+  name: string;
+  slug: string;
+}
+/**
+ * A MAIN TITLE / title hub (e.g. "Secret Wars"). Publication runs,
+ * volumes and issues nest underneath it. `coverAssetId` historically
+ * holds the resolved display URL in the app layer (legacy field name);
+ * `bannerUrl` follows the same convention.
+ */
 export interface TitleDef {
   id: string;
   slug: string;
   name: string;
+  altTitle: string;
   description: string;
   synopsis: string;
   franchiseId: string | null;
   primaryPublisherId: string | null;
   coverAssetId: string | null;
+  bannerUrl: string | null;
+  language: string;
   status: "draft" | "published" | "unpublished" | "archived";
   featured: boolean;
+  sortOrder: number;
   genreIds: string[];
+  /** Keyword display names (registry rows ensured on save). */
+  keywords: string[];
+  characterNames: string[];
+  creatorNames: string[];
 }
+/**
+ * A PUBLICATION RUN / series version (e.g. "Secret Wars (2015)").
+ * Runs own volumes and/or issues directly. `volumeNumber` is legacy
+ * free text kept for back-compat; real volumes are VolumeDef rows.
+ */
 export interface SeriesDef {
   id: string;
   titleId: string;
@@ -280,15 +306,31 @@ export interface SeriesDef {
   startYear: number | null;
   endYear: number | null;
   publisherId: string | null;
+  imprint: string;
   format: string;
   description: string;
   coverAssetId: string | null;
   status: string;
   sortOrder: number;
+  keywords: string[];
+}
+/** A VOLUME inside one publication run (e.g. "Volume 1"). */
+export interface VolumeDef {
+  id: string;
+  seriesId: string;
+  name: string;
+  volumeNumber: string | null;
+  description: string;
+  coverAssetId: string | null;
+  status: string;
+  sortOrder: number;
+  keywords: string[];
 }
 export interface IssueDef {
   id: string;
   seriesId: string;
+  /** Owning volume, or null when the issue sits directly under the run. */
+  volumeId: string | null;
   issueNumber: string;
   issueTitle: string;
   publicationDate: string | null;
@@ -298,7 +340,10 @@ export interface IssueDef {
   coverAssetId: string | null;
   status: string;
   genreIds: string[];
+  keywords: string[];
+  characterNames: string[];
   creatorNames: string[];
+  storyArcs: string[];
   fileAsset: {
     id: string;
     externalFileId: string;
@@ -311,9 +356,125 @@ export interface LocalCatalog {
   publishers: PublisherDef[];
   franchises: FranchiseDef[];
   coverAssets: CoverAsset[];
+  keywords: KeywordDef[];
   titles: TitleDef[];
   series: SeriesDef[];
+  volumes: VolumeDef[];
   issues: IssueDef[];
+}
+
+/** Slugify for entity slugs / keyword slugs (ASCII, hyphenated). */
+export function slugifyText(v: string): string {
+  return v
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+const strArr = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+
+/**
+ * Upgrade any stored/legacy catalog to the current shape: fills new
+ * fields with safe defaults and drops dangling volume references.
+ * Existing records are never discarded or guessed at — ambiguous
+ * links stay null rather than being remapped.
+ */
+export function normalizeCatalog(raw: Partial<LocalCatalog> | null | undefined): LocalCatalog {
+  const base = defaultCatalog();
+  if (!raw) return base;
+  const genres = Array.isArray(raw.genres) && raw.genres.length ? raw.genres : base.genres;
+  const publishers: PublisherDef[] = (raw.publishers ?? []).map((p) => ({
+    id: p.id,
+    slug: p.slug || slugifyText(p.name) || p.id,
+    name: p.name,
+    description: p.description || "",
+  }));
+  const titles: TitleDef[] = (raw.titles ?? []).map((t) => ({
+    id: t.id,
+    slug: t.slug,
+    name: t.name,
+    altTitle: t.altTitle || "",
+    description: t.description || "",
+    synopsis: t.synopsis || "",
+    franchiseId: t.franchiseId ?? null,
+    primaryPublisherId: t.primaryPublisherId ?? null,
+    coverAssetId: t.coverAssetId ?? null,
+    bannerUrl: t.bannerUrl ?? null,
+    language: t.language || "en",
+    status: t.status || "draft",
+    featured: Boolean(t.featured),
+    sortOrder: t.sortOrder ?? 0,
+    genreIds: strArr(t.genreIds),
+    keywords: strArr(t.keywords),
+    characterNames: strArr(t.characterNames),
+    creatorNames: strArr(t.creatorNames),
+  }));
+  const series: SeriesDef[] = (raw.series ?? []).map((s) => ({
+    id: s.id,
+    titleId: s.titleId,
+    name: s.name,
+    volumeNumber: s.volumeNumber ?? null,
+    startYear: s.startYear ?? null,
+    endYear: s.endYear ?? null,
+    publisherId: s.publisherId ?? null,
+    imprint: s.imprint || "",
+    format: s.format || "ongoing",
+    description: s.description || "",
+    coverAssetId: s.coverAssetId ?? null,
+    status: s.status || "draft",
+    sortOrder: s.sortOrder ?? 0,
+    keywords: strArr(s.keywords),
+  }));
+  const volumes: VolumeDef[] = (raw.volumes ?? []).map((v) => ({
+    id: v.id,
+    seriesId: v.seriesId,
+    name: v.name || "",
+    volumeNumber: v.volumeNumber ?? null,
+    description: v.description || "",
+    coverAssetId: v.coverAssetId ?? null,
+    status: v.status || "draft",
+    sortOrder: v.sortOrder ?? 0,
+    keywords: strArr(v.keywords),
+  }));
+  const volumeIds = new Set(volumes.map((v) => v.id));
+  const issues: IssueDef[] = (raw.issues ?? []).map((i) => ({
+    id: i.id,
+    seriesId: i.seriesId,
+    volumeId: i.volumeId && volumeIds.has(i.volumeId) ? i.volumeId : null,
+    issueNumber: i.issueNumber,
+    issueTitle: i.issueTitle || "",
+    publicationDate: i.publicationDate ?? null,
+    displayOrder: i.displayOrder ?? 0,
+    description: i.description || "",
+    pageCount: i.pageCount ?? null,
+    coverAssetId: i.coverAssetId ?? null,
+    status: i.status || "draft",
+    genreIds: strArr(i.genreIds),
+    keywords: strArr(i.keywords),
+    characterNames: strArr(i.characterNames),
+    creatorNames: strArr(i.creatorNames),
+    storyArcs: strArr(i.storyArcs),
+    fileAsset: i.fileAsset ?? null,
+  }));
+  return {
+    genres,
+    publishers,
+    franchises: raw.franchises ?? [],
+    coverAssets: raw.coverAssets ?? [],
+    keywords: (raw.keywords ?? []).map((k) => ({
+      id: k.id,
+      name: k.name,
+      slug: k.slug || slugifyText(k.name),
+    })),
+    titles,
+    series,
+    volumes,
+    issues,
+  };
 }
 
 export function defaultCatalog(): LocalCatalog {
@@ -340,8 +501,10 @@ export function defaultCatalog(): LocalCatalog {
     publishers: [],
     franchises: [],
     coverAssets: [],
+    keywords: [],
     titles: [],
     series: [],
+    volumes: [],
     issues: [],
   };
 }

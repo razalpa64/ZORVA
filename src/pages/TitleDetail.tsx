@@ -14,13 +14,17 @@ import { useAuth } from "../lib/AuthContext";
 import {
   Catalog,
   getCatalog,
+  getPublisherForTitle,
+  getRelatedTitles,
   getSeriesForTitle,
   getIssuesForSeries,
   getFavorites,
   toggleFavorite,
   trackActivity,
 } from "../lib/data";
-import { CoverImage } from "./Home";
+import { CoverImage, TitleCard } from "./Home";
+import { RunCard } from "./CatalogHierarchy";
+import Breadcrumbs from "../components/Breadcrumbs";
 import Reveal from "../components/Reveal";
 
 export default function TitleDetail() {
@@ -29,7 +33,6 @@ export default function TitleDetail() {
   const navigate = useNavigate();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [fav, setFav] = useState(false);
-  const [activeSeries, setActiveSeries] = useState<string | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -52,10 +55,6 @@ export default function TitleDetail() {
     [catalog, title]
   );
 
-  useEffect(() => {
-    if (series.length && !activeSeries) setActiveSeries(series[0].id);
-  }, [series, activeSeries]);
-
   if (!catalog) return <div className="page-loading">Finding that title</div>;
 
   if (!title) {
@@ -70,11 +69,14 @@ export default function TitleDetail() {
     );
   }
 
-  const issues = activeSeries ? getIssuesForSeries(catalog, activeSeries) : [];
   const franchise = catalog.franchises.find((f) => f.id === title.franchiseId);
-  const publisher = catalog.publishers.find((p) => p.id === title.primaryPublisherId);
+  const publisher = getPublisherForTitle(catalog, title);
   const genres = catalog.genres.filter((g) => title.genreIds.includes(g.id));
-  const activeRun = series.find((s) => s.id === activeSeries);
+  const publishedSeries = series.filter((s) => s.status === "published");
+  const firstIssue = publishedSeries
+    .map((s) => getIssuesForSeries(catalog, s.id).find((i) => i.status === "published"))
+    .find(Boolean);
+  const related = getRelatedTitles(catalog, [title.id], 6);
 
   const openIssue = (issueId: string) => {
     if (!user) return navigate("/login");
@@ -90,7 +92,7 @@ export default function TitleDetail() {
   };
 
   const startReading = () => {
-    if (issues[0]) openIssue(issues[0].id);
+    if (firstIssue) openIssue(firstIssue.id);
   };
 
   return (
@@ -100,9 +102,25 @@ export default function TitleDetail() {
           <ArrowLeft size={15} /> Back to library
         </Link>
       </div>
+      <Breadcrumbs
+        items={[
+          { label: "Library", to: "/library" },
+          ...(publisher
+            ? [{ label: publisher.name, to: `/publisher/${publisher.id}` }]
+            : []),
+          { label: title.name },
+        ]}
+      />
 
       {/* Hero */}
-      <header className="title-hero">
+      <header
+        className="title-hero"
+        style={
+          title.bannerUrl
+            ? { backgroundImage: `linear-gradient(rgba(23,20,16,0.72), rgba(23,20,16,0.88)), url(${title.bannerUrl})`, backgroundSize: "cover", backgroundPosition: "center" }
+            : undefined
+        }
+      >
         <Reveal>
           <div className="title-hero-cover">
             <CoverImage titleId={title.coverAssetId} name={title.name} large />
@@ -114,6 +132,7 @@ export default function TitleDetail() {
               {franchise?.name || "Title"} {publisher ? `· ${publisher.name}` : ""}
             </span>
             <h1 className="title-hero-name">{title.name}</h1>
+            {title.altTitle && <p className="title-hero-alt">aka {title.altTitle}</p>}
             <p className="title-hero-desc">{title.description}</p>
 
             <div className="title-tags">
@@ -124,9 +143,19 @@ export default function TitleDetail() {
               ))}
             </div>
 
+            {title.keywords.length > 0 && (
+              <div className="title-tags">
+                {title.keywords.slice(0, 12).map((k) => (
+                  <Link key={k} to={`/library?q=${encodeURIComponent(k)}`} className="title-tag">
+                    <Tag size={12} /> {k}
+                  </Link>
+                ))}
+              </div>
+            )}
+
             <div className="title-actions">
-              <button className="title-cta" onClick={startReading} disabled={issues.length === 0}>
-                <Play size={16} /> {issues.length === 0 ? "No issues yet" : "Start reading"}
+              <button className="title-cta" onClick={startReading} disabled={!firstIssue}>
+                <Play size={16} /> {firstIssue ? "Start reading" : "No issues yet"}
               </button>
               <button
                 className={`title-fav ${fav ? "is-on" : ""}`}
@@ -181,94 +210,60 @@ export default function TitleDetail() {
               {series.length} publication run{series.length === 1 ? "" : "s"}
             </span>
           </div>
+          {title.language && (
+            <div className="title-meta">
+              <span className="title-meta-label">Language</span>
+              <span className="title-meta-value">{title.language.toUpperCase()}</span>
+            </div>
+          )}
+          {title.creatorNames.length > 0 && (
+            <div className="title-meta">
+              <span className="title-meta-label">Creators</span>
+              <span className="title-meta-value">{title.creatorNames.join(", ")}</span>
+            </div>
+          )}
+          {title.characterNames.length > 0 && (
+            <div className="title-meta">
+              <span className="title-meta-label">
+                <Users size={14} /> Characters
+              </span>
+              <span className="title-meta-value">{title.characterNames.join(", ")}</span>
+            </div>
+          )}
         </div>
       </section>
 
-      {/* Available versions — separate runs, never mixed */}
+      {/* Available versions — each run has its own page, issues never mix */}
       <section className="title-block">
         <h2 className="title-block-title">Available versions</h2>
         <p className="title-block-sub">
-          Each publication run is kept separate with its own issues and reading order.
+          Every publication run keeps its own volumes and reading order.
+          Open a run to browse its volumes and issues.
         </p>
 
-        <div className="version-tabs">
-          {series.map((s) => (
-            <button
-              key={s.id}
-              className={`version-tab ${activeSeries === s.id ? "is-on" : ""}`}
-              onClick={() => setActiveSeries(s.id)}
-            >
-              <span className="version-tab-name">{s.name}</span>
-              <span className="version-tab-year">
-                {s.startYear ?? "—"}
-                {s.endYear ? `–${s.endYear}` : ""}
-              </span>
-            </button>
-          ))}
-        </div>
-
-        {activeSeries && activeRun && (
-          <div className="version-run" key={activeRun.id}>
-            <div className="version-run-head">
-              <CoverImage titleId={activeRun.coverAssetId} name={activeRun.name} small />
-              <div>
-                <h3 className="version-run-name">{activeRun.name}</h3>
-                <p className="version-run-desc">{activeRun.description}</p>
-                <span className="version-run-format">
-                  {activeRun.format} {activeRun.startYear ? `· ${activeRun.startYear}` : ""}
-                </span>
-              </div>
-            </div>
-
-            {issues.length === 0 ? (
-              <div className="lib-empty-state">
-                <p>No issues published in this run yet.</p>
-              </div>
-            ) : (
-              <div className="issue-grid">
-                {issues.map((issue, idx) => {
-                  const seriesGenres = catalog.genres.filter((g) =>
-                    issue.genreIds.includes(g.id)
-                  );
-                  return (
-                    <button
-                      key={issue.id}
-                      className="issue-card"
-                      style={{ animationDelay: `${idx * 60}ms` }}
-                      onClick={() => openIssue(issue.id)}
-                    >
-                      <div className="issue-cover">
-                        <CoverImage
-                          titleId={issue.coverAssetId}
-                          name={`${activeRun.name} #${issue.issueNumber}`}
-                        />
-                        <span className="issue-num">#{issue.issueNumber}</span>
-                      </div>
-                      <div className="issue-meta">
-                        <span className="issue-title">{issue.issueTitle}</span>
-                        <span className="issue-sub">
-                          {issue.pageCount ? `${issue.pageCount} pages` : ""}
-                          {issue.publicationDate ? ` · ${issue.publicationDate}` : ""}
-                        </span>
-                        {issue.creatorNames.length > 0 && (
-                          <span className="issue-creators">
-                            {issue.creatorNames.join(", ")}
-                          </span>
-                        )}
-                        {seriesGenres.length > 0 && (
-                          <span className="issue-genres">
-                            {seriesGenres.map((g) => g.name).join(" · ")}
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+        {publishedSeries.length === 0 ? (
+          <div className="lib-empty-state">
+            <p>No publication runs published yet.</p>
+          </div>
+        ) : (
+          <div className="run-card-grid">
+            {publishedSeries.map((s) => (
+              <RunCard key={s.id} catalog={catalog} series={s} />
+            ))}
           </div>
         )}
       </section>
+
+      {related.length > 0 && (
+        <section className="title-block">
+          <h2 className="title-block-title">Related titles</h2>
+          <div className="home-grid">
+            {related.map((t) => (
+              <TitleCard key={t.id} title={t} onOpen={() => navigate(`/title/${t.slug}`)} />
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }
