@@ -50,13 +50,16 @@ Implemented in `src/lib/curl.ts` (pure math, no DOM):
 
 Rendering (`drawCurlSheet` in `src/lib/book.ts`):
 
-- The turning sheet is a 26×34 (realistic) / 18×24 (balanced) vertex mesh;
-  each vertex is curl-transformed; triangles are texture-mapped with
-  per-triangle affine transforms from the existing `DecodedPage` canvases
-  (front texture on the flat region, back texture on the flap).
-- Shading: dark band at the crease (`exp` falloff by signed distance),
-  slight tint on the lifted face, soft cast shadow (offset silhouette +
-  blur) beneath the sheet, paper-coloured base for margins/blank faces.
+- The turning sheet renders as **exactly two clipped draws** (the
+  mesh version proved too slow — see §5): the flat region is one clipped
+  front-texture draw; the flap is one clipped back-texture draw under a
+  single affine matrix (`flapAffine` in `curl.ts` — reflection composed
+  with compression is affine, so no per-triangle work is needed).
+- Shading: gradient band at the crease on both faces, slight tint on the
+  lifted flap, soft cast shadow (layered silhouette fills) beneath the
+  sheet, paper-coloured base for margins/blank faces. The static book
+  body (under-pages, spine, stacks) is cached to an offscreen canvas
+  keyed by spread/size/theme and blitted per frame.
 - **Book construction**: spine groove (existing), plus page-stack
   thickness lines at the outer/bottom edges that grow/shrink with pages
   remaining on each side (`FrameState.stacks`, computed from spread index).
@@ -83,12 +86,16 @@ Rendering (`drawCurlSheet` in `src/lib/book.ts`):
 
 ## 5. Performance
 
-- No GL resources to leak; no new canvases — mesh draws directly from the
-  existing decoded page canvases. Page loading/prefetch/eviction unchanged
+- No GL resources to leak; sheet draws directly from the existing
+  decoded page canvases. Page loading/prefetch/eviction unchanged
   (`PageCache`), so a 300-page comic still only holds a few decoded pages.
-- Curl mesh renders only while a sheet is turning/dragging; idle frames
-  are untouched. Balanced mode roughly halves triangle count.
-- DPR handling and resize behaviour unchanged.
+- Per-frame cost while turning: ~4 image draws (cached body blit, flat
+  face, flap face, shadows) + gradients. (An earlier 1,800-triangle mesh
+  version was far too slow on large screens and was replaced by the
+  two-piece affine renderer — the same reason grabfold/StPageFlip avoid
+  per-triangle texturing.) Drag renders are throttled to one per rAF.
+- DPR handling and resize behaviour unchanged; the body cache key
+  includes size/DPR/theme/spread, and never caches undecoded pages.
 
 ## 6. Testing performed (honest scope)
 
@@ -110,9 +117,9 @@ hide-UI; PDF and CBZ sources; reduced-motion OS setting.
 
 ## 7. Known limitations
 
-- Crease is approximated at triangle resolution (the fold line cuts
-  triangles; centroid face choice + crease shading hide this at normal
-  zoom, may show at extreme magnification).
+- The fold is two perfectly flat pieces (true for a crease fold); there
+  is no rounded curl radius — curvature is conveyed by the compression +
+  shading, so an extreme close-up reads flatter than real paper.
 - 2D projection, not true 3D: no self-occlusion of the standing sheet
   beyond compression + shading; shadow is a blurred silhouette, not a
   computed projection.

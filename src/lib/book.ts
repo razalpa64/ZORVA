@@ -1,5 +1,14 @@
 import { DecodedPage } from "./comicSource";
-import { CurlGeom, PageRect, Pt, transformGrid } from "./curl";
+import {
+  Affine,
+  CurlGeom,
+  PageRect,
+  Pt,
+  applyAffine,
+  composeAffine,
+  flapAffine,
+  transformPoint,
+} from "./curl";
 
 /** Sentinel for "inside front/back cover" — a paper page, not artwork. */
 export const BLANK = -1;
@@ -423,31 +432,11 @@ function fitRectInRect(srcW: number, srcH: number, rect: PageRect) {
   };
 }
 
-interface GridCache {
-  key: string;
-  cols: number;
-  rows: number;
-  pos: Float32Array;
-  sd: Float32Array;
-}
-let gridCache: GridCache | null = null;
-
-function getGrid(cols: number, rows: number): GridCache {
-  const key = `${cols}x${rows}`;
-  if (!gridCache || gridCache.key !== key) {
-    gridCache = {
-      key,
-      cols,
-      rows,
-      pos: new Float32Array((cols + 1) * (rows + 1) * 2),
-      sd: new Float32Array((cols + 1) * (rows + 1)),
-    };
-  }
-  return gridCache;
-}
-
-/** Page rect clipped to the spine side of the crease (the flat region). */
-function clipHalfPlaneRect(rect: PageRect, g: CurlGeom): Pt[] {
+/**
+ * Page rect clipped to one side of the crease line.
+ * sign=+1 keeps the spine/flat side, sign=-1 keeps the flap side.
+ */
+function clipHalfPlaneRect(rect: PageRect, g: CurlGeom, sign: 1 | -1): Pt[] {
   const corners: Pt[] = [
     { x: rect.x, y: rect.y },
     { x: rect.x + rect.w, y: rect.y },
@@ -455,11 +444,11 @@ function clipHalfPlaneRect(rect: PageRect, g: CurlGeom): Pt[] {
     { x: rect.x, y: rect.y + rect.h },
   ];
   const sOf = (pt: Pt) =>
-    (pt.x - g.mid.x) * g.normal.x + (pt.y - g.mid.y) * g.normal.y;
+    sign * ((pt.x - g.mid.x) * g.normal.x + (pt.y - g.mid.y) * g.normal.y);
   const out: Pt[] = [];
-  for (let i = 0; i < corners.length; i++) {
-    const cur = corners[i];
-    const prev = corners[(i + corners.length - 1) % corners.length];
+  for (let k = 0; k < corners.length; k++) {
+    const cur = corners[k];
+    const prev = corners[(k + corners.length - 1) % corners.length];
     const sc = sOf(cur);
     const sprev = sOf(prev);
     const curIn = sc >= 0;
@@ -476,31 +465,53 @@ function clipHalfPlaneRect(rect: PageRect, g: CurlGeom): Pt[] {
   return out;
 }
 
-function traceOutline(
-  ctx: CanvasRenderingContext2D,
-  pos: Float32Array,
-  cols: number,
-  rows: number
-) {
-  const W = cols + 1;
+function tracePolygon(ctx: CanvasRenderingContext2D, pts: Pt[]) {
   ctx.beginPath();
-  let first = true;
-  const line = (i: number, j: number) => {
-    const idx = (j * W + i) * 2;
-    if (first) {
-      ctx.moveTo(pos[idx], pos[idx + 1]);
-      first = false;
-    } else {
-      ctx.lineTo(pos[idx], pos[idx + 1]);
-    }
-  };
-  for (let i = 0; i <= cols; i++) line(i, 0);
-  for (let j = 1; j <= rows; j++) line(cols, j);
-  for (let i = cols - 1; i >= 0; i--) line(i, rows);
-  for (let j = rows - 1; j >= 1; j--) line(j, 0);
+  if (pts.length === 0) return;
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
   ctx.closePath();
 }
 
+/** Sheet outline: rect perimeter sampled finely, curl-transformed. */
+function sheetOutline(rect: PageRect, g: CurlGeom, perEdge = 26): Pt[] {
+  const pts: Pt[] = [];
+  const edge = (x0: number, y0: number, x1: number, y1: number) => {
+    for (let i = 0; i < perEdge; i++) {
+      const t = i / perEdge;
+      pts.push(
+        transformPoint(g, { x: x0 + (x1 - x0) * t, y: y0 + (y1 - y0) * t })
+      );
+    }
+  };
+  edge(rect.x, rect.y, rect.x + rect.w, rect.y);
+  edge(rect.x + rect.w, rect.y, rect.x + rect.w, rect.y + rect.h);
+  edge(rect.x + rect.w, rect.y + rect.h, rect.x, rect.y + rect.h);
+  edge(rect.x, rect.y + rect.h, rect.x, rect.y);
+  return pts;
+}
+
+function polyBbox(pts: Pt[]) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of pts) {
+    if (p.x < x0) x0 = p.x;
+    if (p.x > x1) x1 = p.x;
+    if (p.y < y0) y0 = p.y;
+    if (p.y > y1) y1 = p.y;
+  }
+  return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+}
+
+/**
+ * The curling sheet as exactly TWO clipped draws.
+ *
+ * A fold is two flat pieces: the flat region is the identity map, the
+ * flap is one affine map (reflection + compression). So per frame the
+ * sheet costs: one clipped front draw, one clipped back draw under a
+ * single matrix, two gradient overlays, and outline fills for shadow /
+ * paper / edge. No mesh, no per-triangle rasterization — this is why
+ * production flipbooks (grabfold, StPageFlip) stay at 60fps.
+ */
 function drawCurlSheet(
   ctx: CanvasRenderingContext2D,
   s: FrameState,
@@ -509,47 +520,33 @@ function drawCurlSheet(
   const sheet = s.curlSheet!;
   const geom = sheet.geom;
   const rect = sheet.rect;
-  const quality = s.quality ?? "realistic";
-  const COLS = quality === "realistic" ? 24 : 16;
-  const ROWS = quality === "realistic" ? 32 : 22;
-  const W = COLS + 1;
   const frontPage = provider(sheet.front);
   const backPage = provider(sheet.back);
-  const grid = getGrid(COLS, ROWS);
-  transformGrid(geom, rect, COLS, ROWS, grid.pos, grid.sd);
-  const pos = grid.pos;
-  const sd = grid.sd;
   const lift = geom.lift;
+  const outline = sheetOutline(rect, geom);
 
-  // Cast shadow: layered soft silhouettes. (shadowBlur is orders of
-  // magnitude slower — three cheap fills give a comparable soft edge.)
-  for (let k = 0; k < 3; k++) {
+  // Cast shadow: two layered silhouette fills (no shadowBlur).
+  for (let k = 0; k < 2; k++) {
     ctx.save();
-    ctx.translate(0, lift * (rect.h * 0.03 + k * 4));
-    traceOutline(ctx, pos, COLS, ROWS);
-    ctx.fillStyle = `rgba(0,0,0,${0.055 * lift})`;
+    ctx.translate(0, lift * (rect.h * 0.03 + k * 5));
+    tracePolygon(ctx, outline);
+    ctx.fillStyle = `rgba(0,0,0,${0.07 * lift})`;
     ctx.fill();
     ctx.restore();
   }
 
-  // Paper base (letterbox margins + blank faces such as inside covers).
+  // Paper base (margins + blank faces).
   ctx.save();
-  traceOutline(ctx, pos, COLS, ROWS);
+  tracePolygon(ctx, outline);
   ctx.fillStyle = s.paper;
   ctx.fill();
   ctx.restore();
 
-  // Flat region: a single clipped draw of the front face, plus the dark
-  // band that rolls over the crease. This is the hot-path saver — the
-  // previous version mesh-warped every triangle of the sheet.
-  const flatPoly = clipHalfPlaneRect(rect, geom);
+  // --- Flat region: one clipped draw of the front face. ---
+  const flatPoly = clipHalfPlaneRect(rect, geom, 1);
   if (flatPoly.length >= 3) {
     ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(flatPoly[0].x, flatPoly[0].y);
-    for (let i = 1; i < flatPoly.length; i++)
-      ctx.lineTo(flatPoly[i].x, flatPoly[i].y);
-    ctx.closePath();
+    tracePolygon(ctx, flatPoly);
     ctx.clip();
     if (frontPage) {
       const fit = fitRectInRect(frontPage.width, frontPage.height, rect);
@@ -566,113 +563,88 @@ function drawCurlSheet(
       gr.addColorStop(0, `rgba(0,0,0,${0.3 * lift})`);
       gr.addColorStop(1, "rgba(0,0,0,0)");
       ctx.fillStyle = gr;
-      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+      const bb = polyBbox(flatPoly);
+      ctx.fillRect(bb.x, bb.y, bb.w, bb.h);
     }
     ctx.restore();
   }
 
-  // Lifted flap: mesh triangles only where the sheet has folded over,
-  // each sampling just its own sub-rectangle of the back-face texture.
+  // --- Flap region: one clipped draw of the back face under the affine. ---
   if (backPage) {
-    const fit = fitRectInRect(backPage.width, backPage.height, rect);
-    const isRight = rect.side === "right";
-    const dpr = s.layout.dpr;
-    const srcX = (restX: number) => {
-      const u = isRight
-        ? (restX - rect.spineX) / rect.w
-        : (rect.spineX - restX) / rect.w;
-      const uu = Math.max(0, Math.min(1, u));
-      const frac = isRight ? 1 - uu : uu; // back face, cf. curl.textureFrac
-      const px = rect.x + frac * rect.w;
-      return Math.max(
-        0,
-        Math.min(backPage.width, ((px - fit.x) / fit.w) * backPage.width)
-      );
-    };
-    const srcY = (restY: number) =>
-      Math.max(
-        0,
-        Math.min(backPage.height, ((restY - fit.y) / fit.h) * backPage.height)
-      );
-    const drawFlapTri = (
-      x0: number, y0: number, x1: number, y1: number, x2: number, y2: number,
-      rx0: number, ry0: number, rx1: number, ry1: number, rx2: number, ry2: number,
-      shade: number
-    ) => {
-      const sx0 = srcX(rx0), sy0 = srcY(ry0);
-      const sx1 = srcX(rx1), sy1 = srcY(ry1);
-      const sx2 = srcX(rx2), sy2 = srcY(ry2);
-      const ux = sx1 - sx0, uy = sy1 - sy0;
-      const vx = sx2 - sx0, vy = sy2 - sy0;
-      const det = ux * vy - uy * vx;
-      if (Math.abs(det) < 1e-6) return;
-      const Ux = x1 - x0, Uy = y1 - y0;
-      const Vx = x2 - x0, Vy = y2 - y0;
-      const a = (Ux * vy - Vx * uy) / det;
-      const b = (Uy * vy - Vy * uy) / det;
-      const c = (ux * Vx - vx * Ux) / det;
-      const d = (ux * Vy - vx * Uy) / det;
-      const e = x0 - (a * sx0 + c * sy0);
-      const f = y0 - (b * sx0 + d * sy0);
+    const F = flapAffine(geom);
+    const flapRest = clipHalfPlaneRect(rect, geom, -1);
+    if (flapRest.length >= 3) {
+      const flapScreen = flapRest.map((p) => applyAffine(F, p));
+      const fit = fitRectInRect(backPage.width, backPage.height, rect);
+      // Source-pixel -> rest-page affine for the back face (mirrored in x,
+      // exactly curl.textureFrac's back mapping), then compose with F.
+      const isRight = rect.side === "right";
+      const R: Affine = {
+        a: -(fit.w / backPage.width),
+        b: 0,
+        c: 0,
+        d: fit.h / backPage.height,
+        e: rect.x + rect.spineX - fit.x + (isRight ? rect.w : 0),
+        f: fit.y,
+      };
+      const M = composeAffine(F, R);
       ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.closePath();
+      tracePolygon(ctx, flapScreen);
       ctx.clip();
-      ctx.transform(a, b, c, d, e, f);
-      const bx = Math.min(sx0, sx1, sx2);
-      const by = Math.min(sy0, sy1, sy2);
-      const bw = Math.max(1, Math.max(sx0, sx1, sx2) - bx);
-      const bh = Math.max(1, Math.max(sy0, sy1, sy2) - by);
-      ctx.drawImage(backPage.canvas, bx, by, bw, bh, bx, by, bw, bh);
-      if (shade > 0.01) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.fillStyle = `rgba(0,0,0,${Math.min(0.5, shade)})`;
-        ctx.fill();
+      ctx.transform(M.a, M.b, M.c, M.d, M.e, M.f);
+      ctx.drawImage(backPage.canvas, 0, 0);
+      ctx.setTransform(s.layout.dpr, 0, 0, s.layout.dpr, 0, 0);
+      if (lift > 0.01) {
+        const bw = rect.w * 0.42;
+        const gr = ctx.createLinearGradient(
+          geom.mid.x,
+          geom.mid.y,
+          geom.mid.x - geom.normal.x * bw,
+          geom.mid.y - geom.normal.y * bw
+        );
+        gr.addColorStop(0, `rgba(0,0,0,${0.3 * lift})`);
+        gr.addColorStop(0.55, `rgba(0,0,0,${0.08 * lift})`);
+        gr.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = gr;
+        const bb = polyBbox(flapScreen);
+        ctx.fillRect(bb.x, bb.y, bb.w, bb.h);
+        ctx.fillStyle = `rgba(0,0,0,${0.07 * lift})`;
+        ctx.fillRect(bb.x, bb.y, bb.w, bb.h);
       }
       ctx.restore();
-    };
-    const bandAt = (sAvg: number) =>
-      0.34 * lift * Math.exp(-Math.abs(sAvg) / (rect.w * 0.16)) + 0.08 * lift;
-    for (let j = 0; j < ROWS; j++) {
-      const ry0 = rect.y + (rect.h * j) / ROWS;
-      const ry1 = rect.y + (rect.h * (j + 1)) / ROWS;
-      for (let i = 0; i < COLS; i++) {
-        const a = j * W + i;
-        const b = a + 1;
-        const c = a + W;
-        const d = c + 1;
-        const rx0 = rect.x + (rect.w * i) / COLS;
-        const rx1 = rect.x + (rect.w * (i + 1)) / COLS;
-        const s1 = (sd[a] + sd[b] + sd[c]) / 3;
-        if (s1 < 0) {
-          drawFlapTri(
-            pos[a * 2], pos[a * 2 + 1], pos[b * 2], pos[b * 2 + 1], pos[c * 2], pos[c * 2 + 1],
-            rx0, ry0, rx1, ry0, rx0, ry1,
-            bandAt(s1)
-          );
-        }
-        const s2 = (sd[b] + sd[d] + sd[c]) / 3;
-        if (s2 < 0) {
-          drawFlapTri(
-            pos[b * 2], pos[b * 2 + 1], pos[d * 2], pos[d * 2 + 1], pos[c * 2], pos[c * 2 + 1],
-            rx1, ry0, rx1, ry1, rx0, ry1,
-            bandAt(s2)
-          );
-        }
-      }
     }
   }
 
   // Sheet edge definition.
   ctx.save();
-  traceOutline(ctx, pos, COLS, ROWS);
+  tracePolygon(ctx, outline);
   ctx.strokeStyle = "rgba(0,0,0,0.16)";
   ctx.lineWidth = 1;
   ctx.stroke();
   ctx.restore();
+}
+
+/* ----------------------------------------------------------------------- */
+/* Static book-body cache: under-pages + spine + stacks rarely change     */
+/* during a turn, so render once to an offscreen canvas and blit.         */
+/* ----------------------------------------------------------------------- */
+
+let baseCache: { key: string; canvas: HTMLCanvasElement } | null = null;
+
+function baseCacheKey(s: FrameState, provider: PageProvider): string | null {
+  const okL = s.leftIndex === BLANK || provider(s.leftIndex) !== null;
+  const okR = s.rightIndex === BLANK || provider(s.rightIndex) !== null;
+  if (!okL || !okR) return null; // still loading: draw direct, don't cache blanks
+  const L = s.layout;
+  return [
+    s.leftIndex,
+    s.rightIndex,
+    L.cssW,
+    L.cssH,
+    L.dpr,
+    s.paper,
+    s.stacks ? `${s.stacks.left}/${s.stacks.right}` : "-",
+  ].join("|");
 }
 
 export function drawBookFrame(
@@ -681,7 +653,21 @@ export function drawBookFrame(
   provider: PageProvider
 ) {
   ctx.clearRect(0, 0, s.layout.cssW * s.layout.dpr, s.layout.cssH * s.layout.dpr);
-  drawBookBody(ctx, s, provider);
+  const key = baseCacheKey(s, provider);
+  if (key && baseCache && baseCache.key === key) {
+    ctx.drawImage(baseCache.canvas, 0, 0, s.layout.cssW, s.layout.cssH);
+  } else if (key && typeof document !== "undefined") {
+    const off = document.createElement("canvas");
+    off.width = Math.round(s.layout.cssW * s.layout.dpr);
+    off.height = Math.round(s.layout.cssH * s.layout.dpr);
+    const octx = off.getContext("2d")!;
+    octx.setTransform(s.layout.dpr, 0, 0, s.layout.dpr, 0, 0);
+    drawBookBody(octx, s, provider);
+    baseCache = { key, canvas: off };
+    ctx.drawImage(off, 0, 0, s.layout.cssW, s.layout.cssH);
+  } else {
+    drawBookBody(ctx, s, provider);
+  }
   if (s.curlSheet) drawCurlSheet(ctx, s, provider);
   else if (s.turn) drawTurn(ctx, s, provider);
 }
