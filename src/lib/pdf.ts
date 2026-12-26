@@ -47,8 +47,12 @@ export async function openPdf(blob: Blob): Promise<ComicDocument> {
       );
       return { canvas, width: tmp.width, height: tmp.height };
     })();
-    cache.set(index, task);
-    return task;
+    const guarded = task.catch((err) => {
+      cache.delete(index);
+      throw err;
+    });
+    cache.set(index, guarded);
+    return guarded;
   };
 
   return {

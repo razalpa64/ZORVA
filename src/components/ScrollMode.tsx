@@ -26,7 +26,7 @@ export default function ScrollMode(props: Props) {
       const rect = containerRef.current.getBoundingClientRect();
       setDimensions({
         w: Math.round(rect.width),
-        h: Math.round(p.width / p.height * rect.width),
+        h: Math.round((rect.width * p.height) / p.width),
         ar: p.width / p.height,
       });
     })();

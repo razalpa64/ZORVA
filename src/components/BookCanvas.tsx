@@ -119,7 +119,7 @@ export default function BookCanvas(props: BookCanvasProps) {
       bookX,
       bookY,
     };
-  }, []);
+  }, [ar]);
 
   const applyLayout = useCallback(() => {
     const layout = computeLayout();
@@ -225,6 +225,8 @@ export default function BookCanvas(props: BookCanvasProps) {
   }, [turn, renderFrame]);
 
   /* ------------------------------------------------------------ decode ---- */
+  const [pageError, setPageError] = useState<string | null>(null);
+
   const loadSpread = useCallback(
     async (target: number) => {
       const spread = getSpread(target, pageCount, dir);
@@ -235,7 +237,18 @@ export default function BookCanvas(props: BookCanvasProps) {
       const pb = getSpread(Math.max(0, target - 1), pageCount, dir);
       const back = [pb.L, pb.R].filter((i) => i !== BLANK);
       const all = [...want, ...fwd, ...back];
-      await Promise.all(all.map((i) => pageCache.ensure(i)));
+      const settled = await Promise.allSettled(
+        all.map((i) => pageCache.ensure(i))
+      );
+      const wantFailed = want.some((idx) => {
+        const pos = all.indexOf(idx);
+        return pos >= 0 && settled[pos].status === "rejected";
+      });
+      setPageError(
+        wantFailed
+          ? "This page couldn't be decoded. The file may be corrupted or in an unsupported format."
+          : null
+      );
       renderFrame();
       onProgress?.(spread.R !== BLANK ? spread.R : spread.L, target);
       onRequestPrefetch?.(all);
@@ -257,10 +270,28 @@ export default function BookCanvas(props: BookCanvasProps) {
 
   /* -------------------------------------------------------------- resize */
   useEffect(() => {
+    // Initial layout — without this the canvas never gets sized or drawn.
+    applyLayout();
+    const raf = requestAnimationFrame(() => applyLayout());
     const onResize = () => applyLayout();
     window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    const wrap = wrapRef.current;
+    const ro =
+      wrap && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => applyLayout())
+        : null;
+    ro?.observe(wrap!);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", onResize);
+      ro?.disconnect();
+    };
   }, [applyLayout]);
+
+  // Re-layout (and redraw) when the sampled aspect ratio arrives/changes.
+  useEffect(() => {
+    applyLayout();
+  }, [ar, applyLayout]);
 
   useEffect(() => {
     providerRef.current = buildProvider();
@@ -384,7 +415,21 @@ export default function BookCanvas(props: BookCanvasProps) {
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
       />
-      {!ready && <div className="book-loading">Opening book…</div>}
+      {!ready && !pageError && <div className="book-loading">Opening book…</div>}
+      {ready && pageError && (
+        <div className="reader-error" role="alert">
+          <p>{pageError}</p>
+          <button
+            className="reader-error-btn"
+            onClick={() => {
+              setReady(false);
+              void loadSpread(k);
+            }}
+          >
+            Try again
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -19,18 +19,73 @@ function isImage(name: string): boolean {
   return IMAGE_RE.test(name);
 }
 
+/** Detect the real image type from magic bytes (CBZ entries often have the
+ *  wrong/no extension, and some browsers refuse to sniff octet-stream). */
+export function sniffImageMime(bytes: Uint8Array): string {
+  const starts = (...sig: number[]) =>
+    sig.every((b, i) => bytes[i] === b);
+  if (starts(0xff, 0xd8, 0xff)) return "image/jpeg";
+  if (starts(0x89, 0x50, 0x4e, 0x47)) return "image/png";
+  if (
+    starts(0x52, 0x49, 0x46, 0x46) &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  )
+    return "image/webp";
+  if (starts(0x47, 0x49, 0x46, 0x38)) return "image/gif";
+  if (starts(0x42, 0x4d)) return "image/bmp";
+  // AVIF/HEIC: ISO-BMFF "ftyp" box
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70)
+    return "image/avif";
+  return "application/octet-stream";
+}
+
+async function decodeViaImageElement(
+  blob: Blob
+): Promise<{ width: number; height: number; draw: (c: HTMLCanvasElement) => void }> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Image failed to decode."));
+      el.src = url;
+    });
+    return {
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      draw: (c) => {
+        c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+      },
+    };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 /** Decode raw bytes into a canvas at a capped resolution. */
 async function decodeToCanvas(
   bytes: Uint8Array
 ): Promise<{ canvas: HTMLCanvasElement; width: number; height: number }> {
-  const blob = new Blob([bytes as BlobPart], {
-    type: "application/octet-stream",
-  });
-  const bitmap = await createImageBitmap(blob);
-  const { w, h } = fitWithin(bitmap.width, bitmap.height, MAX_PAGE_DIM);
-  const canvas = await rasterizeToCanvas(bitmap, bitmap.width, bitmap.height, w, h);
-  bitmap.close?.();
-  return { canvas, width: w, height: h };
+  const blob = new Blob([bytes as BlobPart], { type: sniffImageMime(bytes) });
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const { w, h } = fitWithin(bitmap.width, bitmap.height, MAX_PAGE_DIM);
+    const canvas = await rasterizeToCanvas(bitmap, bitmap.width, bitmap.height, w, h);
+    bitmap.close?.();
+    return { canvas, width: w, height: h };
+  } catch {
+    // Fallback for browsers / odd files where createImageBitmap balks.
+    const decoded = await decodeViaImageElement(blob);
+    const { w, h } = fitWithin(decoded.width, decoded.height, MAX_PAGE_DIM);
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    decoded.draw(canvas);
+    return { canvas, width: w, height: h };
+  }
 }
 
 async function makeDocument(ordered: Uint8Array[]): Promise<ComicDocument> {
@@ -40,11 +95,16 @@ async function makeDocument(ordered: Uint8Array[]): Promise<ComicDocument> {
   const getPage = (index: number): Promise<DecodedPage> => {
     const cached = cache.get(index);
     if (cached) return cached;
-    const task = decodeToCanvas(ordered[index]).then((d) => ({
-      canvas: d.canvas,
-      width: d.width,
-      height: d.height,
-    }));
+    const task = decodeToCanvas(ordered[index])
+      .then((d) => ({
+        canvas: d.canvas,
+        width: d.width,
+        height: d.height,
+      }))
+      .catch((err) => {
+        cache.delete(index); // allow a later retry instead of caching failure
+        throw err;
+      });
     cache.set(index, task);
     return task;
   };
