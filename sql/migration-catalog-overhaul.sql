@@ -116,7 +116,11 @@ create unique index if not exists publishers_slug_key
 
 -- Backfill publisher slugs (identity data only — never guesses content).
 update public.publishers
-set slug = lower(trim(regexp_replace(regexp_replace(name, '&', ' and ', 'g'), '[^A-Za-z0-9]+', '-', 'g'), '^-+|-+$', '', 'g')))
+set slug = lower(regexp_replace(
+  regexp_replace(
+    regexp_replace(name, '&', ' and ', 'g'),
+    '[^A-Za-z0-9]+', '-', 'g'),
+  '^-+|-+$', '', 'g'))
 where slug is null;
 
 -- ---------------------------------------------------------------------
