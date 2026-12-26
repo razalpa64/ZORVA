@@ -10,7 +10,7 @@ import {
   trackActivity,
 } from "../lib/data";
 import { fetchDriveFile } from "../lib/drive";
-import { openComic } from "../lib/loader";
+import { detectComicKind, openComic } from "../lib/loader";
 import { PageCache } from "../lib/pageCache";
 import { ComicDocument } from "../lib/comicSource";
 import Reader from "../components/Reader";
@@ -30,6 +30,8 @@ export default function CatalogReader() {
   const [cache, setCache] = useState<PageCache | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [phase, setPhase] = useState("Retrieving from Google Drive");
+  const [progress, setProgress] = useState<{ loaded: number; total?: number } | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -49,12 +51,21 @@ export default function CatalogReader() {
         return;
       }
       try {
+        let lastShown = 0;
         const blob = await fetchDriveFile(
           issue.fileAsset?.externalFileId || "",
-          issue.fileAsset?.originalFilename || "comic"
+          issue.fileAsset?.originalFilename || "comic",
+          (loaded, total) => {
+            // Throttle re-renders: only repaint roughly once per MB.
+            if (loaded - lastShown >= 1024 * 1024 || loaded === total) {
+              lastShown = loaded;
+              setProgress({ loaded, total });
+            }
+          }
         );
-        const kind = blob.type.includes("pdf") ? "pdf" : blob.type.includes("zip") ? "cbz" : "cbr";
-        const opened = await openComic(blob, kind as "pdf" | "cbr" | "cbz");
+        setPhase("Opening the comic…");
+        const kind = await detectComicKind(blob);
+        const opened = await openComic(blob, kind);
         setDoc(opened);
         setCache(new PageCache(opened, opened.pageCount));
         if (user) {
@@ -82,7 +93,21 @@ export default function CatalogReader() {
   }, [doc, cache]);
 
   if (loading) {
-    return <div className="page-loading">Retrieving from Google Drive</div>;
+    const mb = (n: number) =>
+      `${(n / 1048576).toFixed(n >= 100 * 1048576 ? 0 : 1)} MB`;
+    const suffix = progress
+      ? progress.total
+        ? ` — ${mb(progress.loaded)} / ${mb(progress.total)} (${Math.min(100, Math.round((progress.loaded / progress.total) * 100))}%)`
+        : progress.loaded > 0
+          ? ` — ${mb(progress.loaded)} downloaded…`
+          : ""
+      : "";
+    return (
+      <div className="page-loading">
+        {phase}
+        {suffix}
+      </div>
+    );
   }
   if (error || !doc || !cache) {
     return (

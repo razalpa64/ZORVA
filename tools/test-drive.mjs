@@ -1,0 +1,232 @@
+import { build } from "esbuild";
+import { rmSync } from "fs";
+import { Writable } from "node:stream";
+
+// Bundle the client drive module (browser code) for Node-side testing.
+rmSync("tools/_drivetest", { recursive: true, force: true });
+await build({
+  entryPoints: ["src/lib/drive.ts"],
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  outdir: "tools/_drivetest",
+  entryNames: "[name]",
+  outExtension: { ".js": ".mjs" },
+  loader: { ".ts": "ts" },
+  define: { "import.meta.env": "{}" },
+});
+const drive = await import("./_drivetest/drive.mjs");
+const { planChunks, normalizeDriveRef, fetchDriveFile, DRIVE_CHUNK_SIZE } = drive;
+
+const handlerMod = await import("../api/drive.js");
+const handler = handlerMod.default;
+const parseRange = handlerMod.parseRange;
+
+let pass = 0, fail = 0;
+const ok = (name, cond, extra = "") => {
+  console.log(`${cond ? "PASS" : "FAIL"}  ${name}`, cond ? "" : extra);
+  cond ? pass++ : fail++;
+};
+
+/* ------------------------------------------------ planChunks */
+ok("planChunks(0) empty", planChunks(0).length === 0);
+ok("planChunks tiny", JSON.stringify(planChunks(5)) === JSON.stringify([{ start: 0, end: 4 }]));
+ok(
+  "planChunks exact multiple",
+  planChunks(DRIVE_CHUNK_SIZE).length === 1 &&
+    planChunks(DRIVE_CHUNK_SIZE)[0].end === DRIVE_CHUNK_SIZE - 1
+);
+ok(
+  "planChunks +1 spill",
+  planChunks(DRIVE_CHUNK_SIZE + 1).length === 2 &&
+    planChunks(DRIVE_CHUNK_SIZE + 1)[1].end === DRIVE_CHUNK_SIZE
+);
+{
+  const size = 25 * 1024 * 1024 + 123;
+  const cs = planChunks(size);
+  let contiguous = cs[0].start === 0 && cs[cs.length - 1].end === size - 1;
+  let covered = 0;
+  for (let i = 0; i < cs.length; i++) {
+    covered += cs[i].end - cs[i].start + 1;
+    if (i > 0) contiguous = contiguous && cs[i].start === cs[i - 1].end + 1;
+    if (cs[i].end - cs[i].start + 1 > DRIVE_CHUNK_SIZE) contiguous = false;
+  }
+  ok("planChunks 25MB contiguous coverage", contiguous && covered === size);
+  ok("planChunks negative/NaN", planChunks(-1).length === 0 && planChunks(NaN).length === 0);
+}
+
+/* ------------------------------------------------ normalizeDriveRef */
+const ID28 = "1PaH6Qq20VgTKqCADr-9X-Bjht0x7qWNu";
+ok("normalize raw id", normalizeDriveRef(ID28)?.id === ID28);
+ok(
+  "normalize /file/d/ url",
+  normalizeDriveRef(`https://drive.google.com/file/d/${ID28}/view?usp=sharing`)?.id === ID28
+);
+ok(
+  "normalize ?id= url",
+  normalizeDriveRef(`https://drive.google.com/uc?id=${ID28}&export=download`)?.id === ID28
+);
+ok("normalize garbage", normalizeDriveRef("not a drive link") === null);
+ok("normalize empty", normalizeDriveRef("   ") === null);
+
+/* ------------------------------------------------ parseRange (server) */
+ok("parseRange bounded", JSON.stringify(parseRange("bytes=100-199")) === JSON.stringify({ start: 100, end: 199 }));
+ok("parseRange open", JSON.stringify(parseRange("bytes=100-")) === JSON.stringify({ start: 100, end: null }));
+ok("parseRange junk", parseRange("items=0-10") === null && parseRange(undefined) === null && parseRange("bytes=9-2") === null);
+
+/* ------------------------------------------------ handler tests */
+class MockRes extends Writable {
+  constructor() {
+    super();
+    this.chunks = [];
+    this.headersMap = new Map();
+    this.statusCode = 200;
+  }
+  setHeader(k, v) { this.headersMap.set(String(k).toLowerCase(), String(v)); }
+  getHeader(k) { return this.headersMap.get(String(k).toLowerCase()); }
+  _write(chunk, _enc, cb) { this.chunks.push(Buffer.from(chunk)); cb(); }
+  bodyBytes() { return Buffer.concat(this.chunks); }
+  bodyText() { return this.bodyBytes().toString("utf8"); }
+}
+
+const PATTERN = new Uint8Array(1000);
+for (let i = 0; i < PATTERN.length; i++) PATTERN[i] = i % 256;
+
+function upstream(mode) {
+  // mode: "honor" (206 slices) | "ignore" (always 200 full body)
+  return async (url, init) => {
+    const rangeH = init?.headers?.Range;
+    const headers = {
+      "content-type": "application/octet-stream",
+      "content-length": String(PATTERN.length),
+      "content-disposition": 'attachment; filename="test.cbr"',
+    };
+    if (mode === "honor" && rangeH) {
+      const m = rangeH.match(/bytes=(\d+)-(\d*)/);
+      const s = Number(m[1]);
+      const e = m[2] === "" ? PATTERN.length - 1 : Number(m[2]);
+      return new Response(PATTERN.subarray(s, e + 1), {
+        status: 206,
+        headers: {
+          ...headers,
+          "content-range": `bytes ${s}-${e}/${PATTERN.length}`,
+          "content-length": String(e - s + 1),
+        },
+      });
+    }
+    return new Response(PATTERN, { status: 200, headers });
+  };
+}
+
+async function callHandler(url, headers = {}) {
+  const res = new MockRes();
+  const finished = new Promise((r) => res.on("finish", r));
+  await handler({ url, headers, query: {} }, res);
+  await Promise.race([
+    finished,
+    new Promise((r) => setTimeout(r, 3000)),
+  ]);
+  return res;
+}
+
+const realFetch = globalThis.fetch;
+
+// Bad id -> 400 JSON, no upstream call needed.
+globalThis.fetch = upstream("ignore");
+{
+  const res = await callHandler("/api/drive?id=bad!");
+  ok("handler bad id 400", res.statusCode === 400 && res.bodyText().includes("Missing or invalid"));
+}
+
+// Full download: body intact AND no forwarded content-length (stall regression guard).
+{
+  const res = await callHandler(`/api/drive?id=${ID28}`);
+  const body = res.bodyBytes();
+  let same = body.length === PATTERN.length;
+  for (let i = 0; i < PATTERN.length && same; i++) same = body[i] === PATTERN[i];
+  ok("handler full download bytes", res.statusCode === 200 && same);
+  ok("handler full download omits content-length", res.getHeader("content-length") === undefined);
+}
+
+// Range honored upstream -> passthrough 206.
+globalThis.fetch = upstream("honor");
+{
+  const res = await callHandler(`/api/drive?id=${ID28}`, { range: "bytes=100-199" });
+  const body = res.bodyBytes();
+  let same = body.length === 100;
+  for (let i = 0; i < 100 && same; i++) same = body[i] === PATTERN[100 + i];
+  ok("handler range passthrough", res.statusCode === 206 && same);
+  ok("handler range passthrough content-range", res.getHeader("content-range") === "bytes 100-199/1000");
+}
+
+// Range IGNORED upstream -> server slices it out of the 200 stream.
+globalThis.fetch = upstream("ignore");
+{
+  const res = await callHandler(`/api/drive?id=${ID28}`, { range: "bytes=950-999" });
+  const body = res.bodyBytes();
+  let same = body.length === 50;
+  for (let i = 0; i < 50 && same; i++) same = body[i] === PATTERN[950 + i];
+  ok("handler range server-sliced", res.statusCode === 206 && same);
+  ok(
+    "handler sliced headers",
+    res.getHeader("content-range") === "bytes 950-999/1000" &&
+      res.getHeader("content-length") === "50"
+  );
+}
+
+// Meta: size derived from upstream headers.
+{
+  const res = await callHandler(`/api/drive?id=${ID28}&meta=1`);
+  let j = null;
+  try { j = JSON.parse(res.bodyText()); } catch {}
+  ok("handler meta size", res.statusCode === 200 && j?.size === 1000 && j?.name === "test.cbr");
+}
+
+/* ------------------------------------------------ client chunked download (integration) */
+{
+  const TOTAL = 25 * 1024 * 1024 + 777;
+  const BIG = new Uint8Array(TOTAL);
+  for (let i = 0; i < TOTAL; i++) BIG[i] = (i * 7) % 251;
+  let fetchCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    fetchCalls++;
+    const u = String(url);
+    if (u.includes("meta=1")) {
+      return new Response(JSON.stringify({ size: TOTAL, name: "big.cbr" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const rangeH = init?.headers?.Range;
+    const m = String(rangeH).match(/bytes=(\d+)-(\d+)/);
+    const s = Number(m[1]), e = Number(m[2]);
+    return new Response(BIG.subarray(s, e + 1), {
+      status: 206,
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-range": `bytes ${s}-${e}/${TOTAL}`,
+        "content-length": String(e - s + 1),
+      },
+    });
+  };
+  let lastLoaded = 0, lastTotal = 0, progressCalls = 0;
+  const blob = await fetchDriveFile("testfileid1234567890abcde", "big.cbr", (loaded, total) => {
+    progressCalls++;
+    lastLoaded = loaded;
+    lastTotal = total || 0;
+  });
+  ok("client chunked size", blob.size === TOTAL, `got ${blob.size}`);
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  let bytesOk = buf.length === TOTAL;
+  // Spot-check chunk boundaries + ends (full compare would be slow-ish but fine to sample densely)
+  const probes = [0, 1, DRIVE_CHUNK_SIZE - 1, DRIVE_CHUNK_SIZE, DRIVE_CHUNK_SIZE * 2 + 5, TOTAL - 2, TOTAL - 1];
+  for (const p of probes) bytesOk = bytesOk && buf[p] === (p * 7) % 251;
+  ok("client chunked boundary bytes", bytesOk);
+  ok("client chunked requests", fetchCalls === 1 + planChunks(TOTAL).length, `calls=${fetchCalls}`);
+  ok("client chunked progress complete", lastLoaded === TOTAL && lastTotal === TOTAL && progressCalls >= 2);
+}
+
+globalThis.fetch = realFetch;
+rmSync("tools/_drivetest", { recursive: true, force: true });
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);
