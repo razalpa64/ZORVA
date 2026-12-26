@@ -141,11 +141,95 @@ function pipeToResponse(res, nodeStream) {
   nodeStream.pipe(res);
 }
 
+async function listFolderPage(key, folderId, pageToken) {
+  const q = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
+  const fields = encodeURIComponent(
+    "files(id,name,mimeType,size,modifiedTime,md5Checksum),nextPageToken"
+  );
+  const url =
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}` +
+    `&pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}` +
+    `&key=${encodeURIComponent(key)}`;
+  const r = await fetch(url);
+  if (!r.ok) {
+    throw new Error(
+      r.status === 429
+        ? "Drive API rate limit — wait a moment and scan again"
+        : `Drive API HTTP ${r.status}`
+    );
+  }
+  return r.json();
+}
+
+/**
+ * List a folder's files (metadata only — nothing is downloaded).
+ * Paginates fully; with `recursive`, breadth-first descends into
+ * subfolders (bounded: depth via queue cap, 10k file cap).
+ */
+async function listDriveFolder(key, rootFolderId, recursive) {
+  const out = [];
+  const queue = [rootFolderId];
+  const seenFolders = new Set();
+  let qi = 0;
+  while (qi < queue.length && out.length < 10000) {
+    const fid = queue[qi++];
+    if (seenFolders.has(fid)) continue;
+    seenFolders.add(fid);
+    let pageToken;
+    do {
+      const j = await listFolderPage(key, fid, pageToken);
+      for (const f of j.files || []) {
+        if (f.mimeType === "application/vnd.google-apps.folder") {
+          if (recursive && queue.length < 200 && !seenFolders.has(f.id)) {
+            queue.push(f.id);
+          }
+        } else {
+          out.push({
+            id: f.id,
+            name: f.name,
+            mimeType: f.mimeType || undefined,
+            size: f.size ? Number(f.size) : undefined,
+            modifiedTime: f.modifiedTime || undefined,
+            md5Checksum: f.md5Checksum || undefined,
+          });
+        }
+      }
+      pageToken = j.nextPageToken;
+    } while (pageToken);
+  }
+  return out;
+}
+
 export default async function handler(req, res) {
   try {
     const url = new URL(req.url || "/", "http://localhost");
     const id =
       url.searchParams.get("id") || (req.query && req.query.id) || "";
+    const folderId = url.searchParams.get("folder") || "";
+    if (folderId) {
+      if (!ID_RE.test(String(folderId))) {
+        return sendJson(res, 400, { error: "Missing or invalid Drive folder id." });
+      }
+      const key = apiKey();
+      if (!key) {
+        return sendJson(res, 501, {
+          error:
+            "Folder scanning needs a server-side DRIVE_API_KEY (Google Drive API key with Drive API access) in the Vercel environment. Folder listings can't be fetched from the browser without exposing credentials. Set the key, redeploy, and scan again — single-file links keep working without it.",
+        });
+      }
+      try {
+        const files = await listDriveFolder(
+          key,
+          String(folderId),
+          url.searchParams.get("recursive") === "1"
+        );
+        return sendJson(res, 200, { files });
+      } catch (e) {
+        return sendJson(res, 502, {
+          error: `Folder scan failed (${e.message}). Check the folder is shared and the server API key can access Drive.`,
+        });
+      }
+    }
     if (!ID_RE.test(String(id))) {
       return sendJson(res, 400, { error: "Missing or invalid Drive file id." });
     }
@@ -156,7 +240,7 @@ export default async function handler(req, res) {
         const r = await fetch(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
             id
-          )}?fields=name,size,mimeType,modifiedTime&key=${encodeURIComponent(key)}`
+          )}?fields=name,size,mimeType,modifiedTime,md5Checksum&key=${encodeURIComponent(key)}`
         );
         if (!r.ok) {
           return sendJson(res, 502, {
@@ -178,6 +262,7 @@ export default async function handler(req, res) {
           size: j.size ? Number(j.size) : undefined,
           mimeType: j.mimeType,
           modifiedTime: j.modifiedTime || undefined,
+          md5Checksum: j.md5Checksum || undefined,
           rangeSupported,
         });
       }

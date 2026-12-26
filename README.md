@@ -144,6 +144,16 @@ There is **no admin button or admin signup anywhere in the public UI**.
    `VITE_DRIVE_PROXY`. Failures always show an honest message — never
    placeholder content.
 
+**Bulk folder import (Admin → Bulk Comic Import):** paste a Google
+Drive *folder* link to scan it, auto-generate covers/metadata from the
+files (ComicInfo.xml, PDF metadata, filename patterns, cover scoring —
+no OCR, no invented data), review, and import the whole run in one
+click (Draft by default). Folder *listing* is an authorized Drive API
+call, so it needs the server-side `DRIVE_API_KEY` set in Vercel (the
+scan tells you clearly when it's missing); single-file linking and
+reading work without a key, as before. Details and limits:
+`docs/bulk-import.md`.
+
 ## Reading your own files
 
 On Home or Library, **“Open a comic file”** reads a local PDF/CBZ/CBR

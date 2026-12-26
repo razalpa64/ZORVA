@@ -109,3 +109,39 @@ export async function openPdfUrl(
   const pdf = await task.promise;
   return docFromPdf(pdf);
 }
+
+export interface PdfProbe {
+  pageCount: number;
+  title: string | null;
+  author: string | null;
+  creationDate: string | null;
+}
+
+/**
+ * Cheap streaming probe: document metadata + page count without
+ * rendering anything (used by the bulk importer's analysis pass).
+ */
+export async function probePdfUrl(url: string): Promise<PdfProbe> {
+  const task = pdfjsLib.getDocument({
+    url,
+    disableRange: false,
+    disableStream: false,
+    disableAutoFetch: true,
+    rangeChunkSize: RANGE_CHUNK_SIZE,
+  });
+  const pdf = await task.promise;
+  try {
+    const meta = await pdf.getMetadata().catch(() => null);
+    const info = (meta?.info ?? {}) as Record<string, unknown>;
+    const str = (v: unknown) =>
+      typeof v === "string" && v.trim() ? v.trim() : null;
+    return {
+      pageCount: pdf.numPages,
+      title: str(info.Title),
+      author: str(info.Author),
+      creationDate: str(info.CreationDate),
+    };
+  } finally {
+    pdf.destroy();
+  }
+}
