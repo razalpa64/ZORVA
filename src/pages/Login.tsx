@@ -71,18 +71,18 @@ export default function Login() {
               Sign in<span style={{ color: "var(--accent)" }}>✳</span>
             </h1>
             <p className="auth-sub">
-              Use your username and password to return to your shelf.
+              Use your username or email and your password to return to your shelf.
             </p>
           </div>
 
           <form onSubmit={submit} className="auth-form" noValidate>
             <label className="field">
-              <span className="field-label">Username</span>
+              <span className="field-label">Username or email</span>
               <input
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="Your username"
+                placeholder="Username or email"
                 autoComplete="username"
                 autoFocus
                 required
@@ -126,12 +126,12 @@ export default function Login() {
                 style={{ background: "none", border: "none", padding: 0, font: "inherit" }}
                 onClick={async () => {
                   if (!username.trim()) {
-                    setError("Type your username above first, then tap “Forgot password?”.");
+                    setError("Type your username or email above first, then tap “Forgot password?”.");
                     return;
                   }
                   await requestPasswordReset(username);
                   setNotice(
-                    "If that username has an account, a password-reset link is on its way."
+                    "If that account exists, a password-reset link is on its way."
                   );
                 }}
               >
