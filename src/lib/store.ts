@@ -349,6 +349,8 @@ export interface IssueDef {
     externalFileId: string;
     originalFilename: string;
     mimeType: string;
+    /** Background processing state (see migration-streaming-processing.sql). */
+    processingStatus?: string | null;
   } | null;
 }
 export interface LocalCatalog {
@@ -458,7 +460,9 @@ export function normalizeCatalog(raw: Partial<LocalCatalog> | null | undefined):
     characterNames: strArr(i.characterNames),
     creatorNames: strArr(i.creatorNames),
     storyArcs: strArr(i.storyArcs),
-    fileAsset: i.fileAsset ?? null,
+    fileAsset: i.fileAsset
+      ? { ...i.fileAsset, processingStatus: i.fileAsset.processingStatus ?? null }
+      : null,
   }));
   return {
     genres,

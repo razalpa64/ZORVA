@@ -38,6 +38,10 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+function etagFor(id, total) {
+  return `W/"${id}${total ? `-${total}` : ""}"`;
+}
+
 function apiKey() {
   return process.env.DRIVE_API_KEY || process.env.GOOGLE_DRIVE_API_KEY || "";
 }
@@ -152,7 +156,7 @@ export default async function handler(req, res) {
         const r = await fetch(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
             id
-          )}?fields=name,size,mimeType&key=${encodeURIComponent(key)}`
+          )}?fields=name,size,mimeType,modifiedTime&key=${encodeURIComponent(key)}`
         );
         if (!r.ok) {
           return sendJson(res, 502, {
@@ -173,6 +177,7 @@ export default async function handler(req, res) {
           name: j.name,
           size: j.size ? Number(j.size) : undefined,
           mimeType: j.mimeType,
+          modifiedTime: j.modifiedTime || undefined,
           rangeSupported,
         });
       }
@@ -257,7 +262,9 @@ export default async function handler(req, res) {
         const len206 = up.headers.get("content-length");
         if (len206) res.setHeader("content-length", len206);
         res.setHeader("accept-ranges", "bytes");
-        res.setHeader("cache-control", "no-store");
+        res.setHeader("cache-control", "private, max-age=3600");
+        const crTotal = (cr || "").match(/\/(\d+)$/)?.[1];
+        res.setHeader("etag", etagFor(id, crTotal || len206));
         if (nodeStream) return pipeToResponse(res, nodeStream);
         return res.end(Buffer.from(await up.arrayBuffer()));
       }
@@ -275,7 +282,11 @@ export default async function handler(req, res) {
       );
       res.setHeader("content-length", String(end - range.start + 1));
       res.setHeader("accept-ranges", "bytes");
-      res.setHeader("cache-control", "no-store");
+      res.setHeader("cache-control", "private, max-age=3600");
+      res.setHeader(
+        "etag",
+        etagFor(id, Number.isFinite(total) ? total : undefined)
+      );
       if (nodeStream) return pipeToResponse(res, sliceStream(nodeStream, range.start, end));
       const buf = Buffer.from(await up.arrayBuffer());
       return res.end(buf.subarray(range.start, end + 1));
@@ -294,10 +305,10 @@ export default async function handler(req, res) {
       if (cr) res.setHeader("content-range", cr);
       res.setHeader("accept-ranges", "bytes");
     }
-    res.setHeader(
-      "cache-control",
-      "public, max-age=3600, stale-while-revalidate=86400"
-    );
+    res.setHeader("accept-ranges", "bytes");
+    const fullLen = up.headers.get("content-length");
+    if (fullLen) res.setHeader("etag", etagFor(id, fullLen));
+    res.setHeader("cache-control", "private, max-age=3600");
     if (nodeStream) return pipeToResponse(res, nodeStream);
     return res.end(Buffer.from(await up.arrayBuffer()));
   } catch {

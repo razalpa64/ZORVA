@@ -64,6 +64,8 @@ require an admin role verified in the database (`is_admin()`).
    run it instead; both paths end at the same schema.)
    Then also run [`sql/migration-catalog-overhaul.sql`](sql/migration-catalog-overhaul.sql)
    (volumes, keyword joins, extra metadata, covers bucket).
+   Then also run [`sql/migration-streaming-processing.sql`](sql/migration-streaming-processing.sql)
+   (background processing status for linked Drive files).
 3. (Optional, recommended) **Authentication → Providers → Email**: keep
    “Confirm email” **on** for production. The app handles both modes and
    tells the user to check their inbox when confirmation is pending.
@@ -118,15 +120,24 @@ There is **no admin button or admin signup anywhere in the public UI**.
    server-side (share files as “Anyone with the link”). Large files
    download as parallel byte-range chunks with a stall watchdog, the
    reader shows live MB/percent progress, and downloaded comics are
-   cached on the device (IndexedDB) so reopening is instant. Downloads
-   go browser-direct from Google first (parallel byte ranges when
-   Google answers 206, a single stream when it answers 200) so no
-   serverless time cap can truncate a large file; the bundled
-   `/api/drive` function is the fallback and probes range support
-   before parallelizing. Every download is size- and format-validated
-   before caching, so a cut-off transfer can never poison the device
-   cache. CBZ/CBR archives open lazily (pages extract on demand
-   instead of decompressing the whole file up front). For large files
+   cached on the device (IndexedDB) so reopening is instant. Opening is
+   streamed, not download-then-read: PDFs load through PDF.js with
+   HTTP Range + progressive rendering (`disableAutoFetch` on, so the
+   first pages paint while the rest arrives), CBZ archives are
+   indexed by fetching only the tail + central directory and then
+   fetching pages one at a time, and CBR (browsers have no RAR
+   streaming API) downloads via validated parallel chunks and then
+   extracts pages lazily. The reader shell (book skeleton with the
+   issue cover + progress) appears instantly; see
+   `docs/streaming-reader.md`. Downloads go browser-direct from
+   Google first so no serverless time cap can truncate a large file;
+   the bundled `/api/drive` function (ETag/206-aware) is the fallback
+   delivery path and probes range support before parallelizing.
+   Every whole-file download is size- and format-validated before
+   caching, so a cut-off transfer can never poison the device cache.
+   When an admin links a Drive file it is also indexed in the
+   background (page count recorded, cover generated if missing —
+   status shown on the Drive tab). For large files
    (>100MB interstitials) add a Google API key as the **server-side**
    Vercel env `DRIVE_API_KEY`, or deploy your own proxy (service-account
    authorized, id validated against `file_assets`) and set
@@ -181,5 +192,6 @@ src/pages/                  Home, Library, TitleDetail, Login, Register,
                             Onboarding, Dashboard, Admin, readers
 sql/zorva-setup.sql         one-file Supabase setup (run this)
 sql/migration-catalog-overhaul.sql  catalog overhaul migration (run after setup)
+sql/migration-streaming-processing.sql  processing-status column (run after overhaul)
 sql/schema.sql              reference schema (kept in sync)
 ```

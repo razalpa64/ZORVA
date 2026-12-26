@@ -12,14 +12,16 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
 const MAX_PAGE_DIM = 1600;
 
-/**
- * Load a PDF into a ComicDocument.
- * Pages are decoded on demand and cached so we never render the whole file at
- * once — opening a 400-page PDF must feel instant.
- */
-export async function openPdf(blob: Blob): Promise<ComicDocument> {
-  const buf = await blob.arrayBuffer();
-  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+type PdfDocumentProxy = Awaited<
+  ReturnType<typeof pdfjsLib.getDocument>["promise"]
+>;
+
+/** Bound per-document page caches so long sessions can't grow without limit. */
+const MAX_CACHED_PAGES = 48;
+/** Range chunk size for URL streaming: fewer, larger requests suit comics. */
+const RANGE_CHUNK_SIZE = 256 * 1024;
+
+function docFromPdf(pdf: PdfDocumentProxy): ComicDocument {
   const cache = new Map<number, Promise<DecodedPage>>();
 
   const getPage = (index: number): Promise<DecodedPage> => {
@@ -52,6 +54,10 @@ export async function openPdf(blob: Blob): Promise<ComicDocument> {
       throw err;
     });
     cache.set(index, guarded);
+    if (cache.size > MAX_CACHED_PAGES) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined && oldest !== index) cache.delete(oldest);
+    }
     return guarded;
   };
 
@@ -63,4 +69,43 @@ export async function openPdf(blob: Blob): Promise<ComicDocument> {
       pdf.destroy();
     },
   };
+}
+
+/**
+ * Load a PDF from an in-memory blob (whole file already downloaded —
+ * used for local files and as the universal fallback).
+ */
+export async function openPdf(blob: Blob): Promise<ComicDocument> {
+  const buf = await blob.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+  return docFromPdf(pdf);
+}
+
+/**
+ * Stream a PDF from a URL with PDF.js progressive loading:
+ *   - HTTP Range requests fetch only the pieces each page needs
+ *     (xref/metadata first, then page content on demand).
+ *   - disableAutoFetch prevents an eager whole-document download.
+ *   - disableStream stays OFF so that, when the server ignores
+ *     Range, bytes arriving over one stream still render pages
+ *     progressively instead of waiting for EOF.
+ * `onProgress` reports stream bytes (loaded/total) when known.
+ */
+export async function openPdfUrl(
+  url: string,
+  onProgress?: (loaded: number, total?: number) => void
+): Promise<ComicDocument> {
+  const task = pdfjsLib.getDocument({
+    url,
+    disableRange: false,
+    disableStream: false,
+    disableAutoFetch: true,
+    rangeChunkSize: RANGE_CHUNK_SIZE,
+  });
+  if (onProgress) {
+    task.onProgress = (p: { loaded: number; total: number }) =>
+      onProgress(p.loaded, p.total || undefined);
+  }
+  const pdf = await task.promise;
+  return docFromPdf(pdf);
 }
