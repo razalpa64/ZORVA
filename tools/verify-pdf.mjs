@@ -1,0 +1,10 @@
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { readFileSync } from "fs";
+const data = new Uint8Array(readFileSync("tools/sample-comic.pdf"));
+const doc = await getDocument({ data, useWorkerFetch: false, isEvalSupported: false }).promise;
+console.log("pages:", doc.numPages);
+const page = await doc.getPage(1);
+const vp = page.getViewport({ scale: 1 });
+console.log("page1 size:", vp.width, "x", vp.height);
+await doc.destroy();
+console.log("PDF OK");
