@@ -194,6 +194,58 @@ export function creaseSegment(g: CurlGeom, rect: PageRect): [Pt, Pt] | null {
   ];
 }
 
+export interface Affine {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  e: number;
+  f: number;
+}
+
+/**
+ * The flap transform as ONE affine map (rest -> screen).
+ *
+ * Reflection across the crease composed with perpendicular compression
+ * toward the crease is affine: out = m + (I - (1+comp)·nn^T)·(p - m).
+ * That means the whole lifted flap can be drawn with a single clipped
+ * drawImage under one matrix — no per-triangle mesh required. This is
+ * the key performance insight behind smooth implementations.
+ */
+export function flapAffine(g: CurlGeom): Affine {
+  const k = 1 + g.comp;
+  const nx = g.normal.x;
+  const ny = g.normal.y;
+  const a = 1 - k * nx * nx;
+  const b = -k * ny * nx;
+  const c = -k * nx * ny;
+  const d = 1 - k * ny * ny;
+  return {
+    a,
+    b,
+    c,
+    d,
+    e: g.mid.x - (a * g.mid.x + c * g.mid.y),
+    f: g.mid.y - (b * g.mid.x + d * g.mid.y),
+  };
+}
+
+export function applyAffine(m: Affine, p: Pt): Pt {
+  return { x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f };
+}
+
+/** outer ∘ inner (apply inner first). Canvas convention. */
+export function composeAffine(outer: Affine, inner: Affine): Affine {
+  return {
+    a: outer.a * inner.a + outer.c * inner.b,
+    b: outer.b * inner.a + outer.d * inner.b,
+    c: outer.a * inner.c + outer.c * inner.d,
+    d: outer.b * inner.c + outer.d * inner.d,
+    e: outer.a * inner.e + outer.c * inner.f + outer.e,
+    f: outer.b * inner.e + outer.d * inner.f + outer.f,
+  };
+}
+
 /**
  * Bulk-transform a regular grid over the page rect into flat arrays:
  * `posOut` receives (x, y) pairs row-major, `sdOut` the signed crease

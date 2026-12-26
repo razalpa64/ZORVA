@@ -210,5 +210,39 @@ ok("no NaN across drag sweep", nanFree);
   ok("transformGrid agrees with transformPoint", maxErr < 0.01, `maxErr=${maxErr}`);
 }
 
+// flapAffine must reproduce transformPoint exactly on the flap side,
+// and fix every crease point in place.
+{
+  const F = curl.flapAffine(computeCurl(rectR, O, { x: 380, y: 300 }));
+  let maxErr = 0;
+  let creaseErr = 0;
+  for (let x = 310; x <= 600; x += 29) {
+    for (let y = 60; y <= 440; y += 37) {
+      const v = { x, y };
+      if (signedDist(computeCurl(rectR, O, { x: 380, y: 300 }), v) < 0) {
+        const q = curl.applyAffine(F, v);
+        const r = transformPoint(computeCurl(rectR, O, { x: 380, y: 300 }), v);
+        maxErr = Math.max(maxErr, Math.abs(q.x - r.x), Math.abs(q.y - r.y));
+      }
+    }
+  }
+  const gg2 = computeCurl(rectR, O, { x: 380, y: 300 });
+  const seg2 = creaseSegment(gg2, rectR);
+  if (seg2) {
+    for (const p of seg2) {
+      const q = curl.applyAffine(curl.flapAffine(gg2), p);
+      creaseErr = Math.max(creaseErr, Math.abs(q.x - p.x), Math.abs(q.y - p.y));
+    }
+  }
+  ok("flapAffine == transformPoint on flap", maxErr < 0.01, `maxErr=${maxErr}`);
+  ok("flapAffine fixes crease points", creaseErr < 0.01, `creaseErr=${creaseErr}`);
+  // comp=1 => pure reflection: corner maps exactly to drag point.
+  const gFull = computeCurl(rectR, O, { x: 200, y: 450 });
+  const F1 = curl.flapAffine({ ...gFull, comp: 1 });
+  const q1 = curl.applyAffine(F1, O);
+  near("comp=1 corner reflects to drag (x)", q1.x, 200);
+  near("comp=1 corner reflects to drag (y)", q1.y, 450);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
