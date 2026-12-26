@@ -181,19 +181,38 @@ export async function openCbr(blob: Blob): Promise<ComicDocument> {
     return p;
   };
 
+  // Fallback index, built lazily only if the by-name fast path ever
+  // misses (duplicate entry names): one full extraction keyed by
+  // name + occurrence, reused for every later page.
+  let fullIndex: Map<string, Uint8Array> | null = null;
+
   const getBytes = (index: number) =>
     serialized(async () => {
       const target = targets[index];
-      let seen = 0;
-      const { files } = extractor.extract({
-        files: (fh) => {
-          if (fh.name !== target.name) return false;
-          return seen++ === target.occ;
-        },
-      });
-      for (const f of files) {
-        if (f.extraction) return f.extraction;
+      // Fast path: extract by exact name (unrar seeks past everything
+      // else without decompressing it), then pick this occurrence.
+      // NOTE: no counting inside a filter predicate — the library may
+      // call predicates more than once per header, which silently
+      // selects the wrong entry.
+      const byName = extractor.extract({ files: [target.name] });
+      let n = 0;
+      for await (const f of byName.files) {
+        if (!f.extraction) continue;
+        if (n++ === target.occ) return f.extraction;
       }
+      if (!fullIndex) {
+        fullIndex = new Map();
+        const counts = new Map<string, number>();
+        const all = extractor.extract({});
+        for await (const f of all.files) {
+          if (!f.extraction) continue;
+          const occ = counts.get(f.fileHeader.name) ?? 0;
+          counts.set(f.fileHeader.name, occ + 1);
+          fullIndex.set(`${f.fileHeader.name}${occ}`, f.extraction);
+        }
+      }
+      const hit = fullIndex.get(`${target.name}${target.occ}`);
+      if (hit) return hit;
       throw new Error(`Couldn't extract page ${index + 1} from the RAR archive.`);
     });
 
