@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, X, List, SlidersHorizontal, Star } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  X,
+  List,
+  SlidersHorizontal,
+  Star,
+  Maximize,
+  Minimize,
+  EyeOff,
+  Eye,
+} from "lucide-react";
 import { PageCache, sampleAspect } from "../lib/pageCache";
 import { getProgress, setProgress, addBookmark, removeBookmark, getBookmarks, Bookmark } from "../lib/storage";
 import { totalSpreads } from "../lib/spread";
-import BookCanvas from "./BookCanvas";
+import BookCanvas, { type BookCanvasHandle } from "./BookCanvas";
 import SinglePageMode from "./SinglePageMode";
 import ScrollMode from "./ScrollMode";
 import ProgressBar from "./ProgressBar";
@@ -45,6 +56,35 @@ export default function Reader(props: ReaderProps) {
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [active, setActive] = useState(true);
   const hideTimer = useRef<number | null>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const bookRef = useRef<BookCanvasHandle>(null);
+  const [uiHidden, setUiHidden] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await shellRef.current?.requestFullscreen();
+      }
+    } catch {
+      /* fullscreen unavailable (iframe perms etc.) — reading continues */
+    }
+  }, []);
+
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setUiHidden(false);
+    };
+    document.addEventListener("fullscreenchange", onFs);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFs);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
 
   // load preferences + progress + bookmarks
   useEffect(() => {
@@ -118,7 +158,7 @@ export default function Reader(props: ReaderProps) {
   };
 
   const topBar = (
-    <div className={`reader-bar ${showUI ? "is-visible" : ""}`}>
+    <div className={`reader-bar ${showUI && !uiHidden ? "is-visible" : ""}`}>
       <button className="rb-icon" onClick={onClose} aria-label="Close reader">
         <X size={18} />
       </button>
@@ -129,6 +169,22 @@ export default function Reader(props: ReaderProps) {
         </span>
       </div>
       <div className="rb-actions">
+        <button
+          className="rb-icon"
+          onClick={() => setUiHidden(true)}
+          aria-label="Hide controls (tap centre of page to bring them back)"
+          title="Hide controls"
+        >
+          <EyeOff size={18} />
+        </button>
+        <button
+          className={`rb-icon ${isFullscreen ? "is-active" : ""}`}
+          onClick={toggleFullscreen}
+          aria-label={isFullscreen ? "Exit full screen" : "Full screen"}
+          title={isFullscreen ? "Exit full screen" : "Full screen"}
+        >
+          {isFullscreen ? <Minimize size={18} /> : <Maximize size={18} />}
+        </button>
         <button className="rb-icon" onClick={() => setShowGrid(true)} aria-label="Page navigator">
           <List size={18} />
         </button>
@@ -140,12 +196,11 @@ export default function Reader(props: ReaderProps) {
   );
 
   const nav = (
-    <div className={`reader-nav ${showUI ? "is-visible" : ""}`}>
+    <div className={`reader-nav ${showUI && !uiHidden ? "is-visible" : ""}`}>
       <button
         className="rb-nav"
         onClick={() => {
-          // navigate by one spread/page depending on mode
-          if (mode === "book") setK((v) => Math.max(0, v - 1));
+          if (mode === "book" || mode === "minimal") bookRef.current?.turn(false);
           else setPage((p) => Math.max(0, p - 1));
         }}
         aria-label="Previous"
@@ -159,7 +214,7 @@ export default function Reader(props: ReaderProps) {
       <button
         className="rb-nav"
         onClick={() => {
-          if (mode === "book") setK((v) => Math.min(totalSpreads(pageCount) - 1, v + 1));
+          if (mode === "book" || mode === "minimal") bookRef.current?.turn(true);
           else setPage((p) => Math.min(pageCount - 1, p + 1));
         }}
         aria-label="Next"
@@ -171,10 +226,15 @@ export default function Reader(props: ReaderProps) {
 
   return (
     <div
-      className="reader-shell"
+      ref={shellRef}
+      className={`reader-shell ${uiHidden ? "ui-hidden" : ""}`}
       style={themeStyle}
       data-theme={bg}
-      onMouseMove={showControls}
+      onMouseMove={(e) => {
+        showControls();
+        // Moving the mouse to the very top edge reveals hidden chrome.
+        if (uiHidden && e.clientY < 72) setUiHidden(false);
+      }}
       onClick={showControls}
       onPointerDown={showControls}
     >
@@ -183,7 +243,9 @@ export default function Reader(props: ReaderProps) {
       <div className="reader-stage" style={{ position: "relative" }}>
           {mode === "book" || mode === "minimal" ? (
             <BookCanvas
+              ref={bookRef}
               key={mode}
+              onCenterTap={() => setUiHidden((h) => !h)}
               pageCache={pageCache}
               pageCount={pageCount}
               k={k}
@@ -217,7 +279,7 @@ export default function Reader(props: ReaderProps) {
         )}
 
         {/* page bookmark button in book/single modes */}
-        {(mode === "book" || mode === "single") && showUI && (
+        {(mode === "book" || mode === "single") && showUI && !uiHidden && (
           <button
             className="reader-bm"
             onClick={(e) => toggleFav(mode === "book" ? k * 2 : page, e)}
@@ -229,6 +291,16 @@ export default function Reader(props: ReaderProps) {
       </div>
 
       {nav}
+
+      {uiHidden && (
+        <button
+          className="reader-show-btn"
+          onClick={() => setUiHidden(false)}
+          aria-label="Show controls"
+        >
+          <Eye size={15} /> Show controls
+        </button>
+      )}
 
       {showSettings && (
         <SettingsPanel
