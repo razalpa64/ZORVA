@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   LayoutDashboard,
   BookText,
@@ -19,6 +19,7 @@ import {
   Tags,
   LibraryBig,
   Upload,
+  FolderSearch,
   Eye,
   ChevronDown,
   ChevronRight,
@@ -36,18 +37,30 @@ import {
 import {
   normalizeDriveRef,
   fetchDriveMeta,
+  fetchDriveFolder,
+  normalizeDriveFolderRef,
   evictDriveCache,
   type DriveMeta,
+  type DriveFolderFile,
 } from "../lib/drive";
 import { openDriveComic } from "../lib/driveOpen";
-import { makeCoverThumb } from "../lib/loader";
-import { processCoverBlob } from "../lib/coverUpload";
+import { pickCoverFromDoc, canvasToCoverBlob } from "../lib/coverExtract";
+import {
+  analyzeDriveFile,
+  compareIssueLabels,
+  detectBulkFormat,
+  extractPageCoverBlob,
+  type BulkFormat,
+  type BulkSuggestion,
+} from "../lib/bulkImport";
+import { processCoverBlob, processCoverFile } from "../lib/coverUpload";
 import { local, isSupabaseConfigured, slugifyText } from "../lib/store";
 import type { IssueDef, SeriesDef, TitleDef, VolumeDef } from "../lib/store";
 import {
   generateIssueKeywords,
   generateSeriesKeywords,
   generateTitleKeywords,
+  dedupeKeywords,
   keywordUsageCounts,
   slugifyKeyword,
 } from "../lib/keywords";
@@ -65,6 +78,7 @@ type Tab =
   | "genres"
   | "keywords"
   | "drive"
+  | "drivebulk"
   | "import"
   | "users"
   | "analytics";
@@ -150,6 +164,7 @@ export default function Admin() {
           <button className={tab === "keywords" ? "is-on" : ""} onClick={() => setTab("keywords")}><Tags size={16} /> Keywords</button>
           <div className="admin-nav-group">Assets &amp; tools</div>
           <button className={tab === "drive" ? "is-on" : ""} onClick={() => setTab("drive")}><HardDrive size={16} /> Google Drive</button>
+          <button className={tab === "drivebulk" ? "is-on" : ""} onClick={() => setTab("drivebulk")}><FolderSearch size={16} /> Bulk Comic Import</button>
           <button className={tab === "import" ? "is-on" : ""} onClick={() => setTab("import")}><Upload size={16} /> Bulk import (CSV)</button>
           <div className="admin-nav-group">System</div>
           <button className={tab === "users" ? "is-on" : ""} onClick={() => setTab("users")}><Users size={16} /> Users</button>
@@ -170,6 +185,7 @@ export default function Admin() {
         {tab === "keywords" && <KeywordsManager />}
         {tab === "users" && <UsersManager />}
         {tab === "drive" && <DriveManager />}
+        {tab === "drivebulk" && <BulkComicImport />}
         {tab === "import" && <BulkImport />}
         {tab === "analytics" && <Analytics />}
       </main>
@@ -2632,11 +2648,9 @@ function DriveManager() {
       try {
         if (!found.coverAssetId) {
           await applyIssuePatch(issueId, { status: "generating-thumbnail" });
-          const thumb = await makeCoverThumb(doc, 900);
-          if (thumb) {
-            const blob = await (await fetch(thumb)).blob();
-            cover = await processCoverBlob(blob);
-          }
+          const pick = await pickCoverFromDoc(doc);
+          const blob = await canvasToCoverBlob(pick.page.canvas, 900);
+          if (blob) cover = await processCoverBlob(blob);
         } else {
           await applyIssuePatch(issueId, { status: "processing" });
         }
@@ -3166,6 +3180,1033 @@ function DriveManager() {
     </div>
   );
 }
+
+/* ---------------- Bulk Comic Import (Drive folder) ---------------- */
+
+type BulkRowStatus =
+  | "unsupported"
+  | "duplicate"
+  | "pending"
+  | "processing"
+  | "ready"
+  | "review"
+  | "failed"
+  | "imported"
+  | "skipped";
+
+interface BulkRow {
+  file: DriveFolderFile;
+  format: BulkFormat;
+  status: BulkRowStatus;
+  stage?: string;
+  error?: string;
+  warning?: string;
+  selected: boolean;
+  issueNumber: string;
+  issueTitle: string;
+  publicationDate: string;
+  keywordsText: string;
+  volumeId: string; // "__dest__" | "__none__" | volume id
+  coverBlob: Blob | null;
+  coverPage: number | null;
+  coverPreviewUrl: string | null;
+  coverUrlOverride: string | null;
+  suggestion: BulkSuggestion | null;
+}
+
+interface BulkImportSummary {
+  scanned: number;
+  selected: number;
+  imported: Array<{ label: string; slug: string | null }>;
+  skipped: Array<{ name: string; reason: string }>;
+  failed: number;
+  review: number;
+  coverWarnings: number;
+}
+
+const BULK_STATUS_ORDER: Record<BulkRowStatus, number> = {
+  failed: 0,
+  review: 1,
+  duplicate: 2,
+  pending: 3,
+  processing: 4,
+  ready: 5,
+  unsupported: 6,
+  skipped: 7,
+  imported: 8,
+};
+
+function bulkPill(status: BulkRowStatus, stage?: string): { cls: string; label: string } {
+  switch (status) {
+    case "ready": return { cls: "proc-pill proc-ready", label: "Ready" };
+    case "imported": return { cls: "proc-pill proc-ready", label: "Imported" };
+    case "failed": return { cls: "proc-pill proc-failed", label: "Failed" };
+    case "review": return { cls: "proc-pill proc-working", label: "Needs review" };
+    case "processing": return { cls: "proc-pill proc-working", label: stage || "Processing…" };
+    case "duplicate": return { cls: "proc-pill", label: "Duplicate" };
+    case "unsupported": return { cls: "proc-pill", label: "Unsupported" };
+    case "skipped": return { cls: "proc-pill", label: "Skipped" };
+    default: return { cls: "proc-pill", label: "Pending" };
+  }
+}
+
+function BulkComicImport() {
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
+  // Destination
+  const [pubSel, setPubSel] = useState("");
+  const [pubNew, setPubNew] = useState("");
+  const [titleSel, setTitleSel] = useState("");
+  const [titleNew, setTitleNew] = useState("");
+  const [runSel, setRunSel] = useState("");
+  const [runNew, setRunNew] = useState("");
+  const [destVolSel, setDestVolSel] = useState("__none__");
+  const [destVolNew, setDestVolNew] = useState("");
+  // Folder scan
+  const [folderRef, setFolderRef] = useState("");
+  const [recursive, setRecursive] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState("");
+  // Rows + processing
+  const [rows, setRows] = useState<BulkRow[]>([]);
+  const [processing, setProcessing] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
+  const cancelRef = useRef(false);
+  // Table controls
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [sortBy, setSortBy] = useState<"name" | "issue" | "size" | "status">("issue");
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [bulkKeywords, setBulkKeywords] = useState("");
+  // Import
+  const [importMode, setImportMode] = useState<"draft" | "published">("draft");
+  const [importing, setImporting] = useState(false);
+  const [destError, setDestError] = useState("");
+  const [summary, setSummary] = useState<BulkImportSummary | null>(null);
+
+  useEffect(() => {
+    getCatalog().then((c) => {
+      setCatalog(c);
+      if (!pubSel && c.publishers[0]) setPubSel(c.publishers[0].id);
+      if (!titleSel && c.titles[0]) setTitleSel(c.titles[0].id);
+      if (!runSel && c.series[0]) setRunSel(c.series[0].id);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const persist = async (next: Catalog) => {
+    await saveCatalog(
+      next as unknown as Awaited<ReturnType<typeof getCatalog>> & { coverAssets: [] }
+    );
+    setCatalog(await getCatalog());
+  };
+
+  const patchRow = (fileId: string, patch: Partial<BulkRow>) =>
+    setRows((prev) => prev.map((r) => (r.file.id === fileId ? { ...r, ...patch } : r)));
+
+  /* --- destination resolution for selects/preview --- */
+  const publishers = catalog?.publishers || [];
+  const titlesFiltered = useMemo(() => {
+    const all = catalog?.titles || [];
+    if (pubNew.trim() || !pubSel) return all;
+    return all.filter((t) => !t.primaryPublisherId || t.primaryPublisherId === pubSel);
+  }, [catalog, pubSel, pubNew]);
+  const runsFiltered = useMemo(() => {
+    const all = catalog?.series || [];
+    if (titleNew.trim() || !titleSel) return all;
+    return all.filter((s) => s.titleId === titleSel);
+  }, [catalog, titleSel, titleNew]);
+  const volsFiltered = useMemo(() => {
+    if (runNew.trim() || !runSel) return [];
+    return (catalog?.volumes || []).filter((v) => v.seriesId === runSel);
+  }, [catalog, runSel, runNew]);
+
+  const dPubName =
+    pubNew.trim() ||
+    publishers.find((p) => p.id === pubSel)?.name ||
+    "";
+  const dTitleName =
+    titleNew.trim() ||
+    (catalog?.titles || []).find((t) => t.id === titleSel)?.name ||
+    "";
+  const dRunName =
+    runNew.trim() ||
+    (catalog?.series || []).find((s) => s.id === runSel)?.name ||
+    "";
+  const dRun = (catalog?.series || []).find((s) => s.id === runSel);
+  const dVolName =
+    destVolNew.trim() ||
+    (catalog?.volumes || []).find((v) => v.id === destVolSel)?.name ||
+    "";
+
+  /* --- Step 2: scan folder --- */
+  const scan = async () => {
+    if (scanning || processing) return;
+    setScanError("");
+    setScanning(true);
+    try {
+      const files = await fetchDriveFolder(folderRef, { recursive });
+      for (const r of rows) {
+        if (r.coverPreviewUrl?.startsWith("blob:")) URL.revokeObjectURL(r.coverPreviewUrl);
+      }
+      const linkedIds = new Set(
+        (catalog?.issues || [])
+          .map(
+            (i) =>
+              normalizeDriveRef(i.fileAsset?.externalFileId || "")?.id ||
+              i.fileAsset?.externalFileId ||
+              ""
+          )
+          .filter(Boolean)
+      );
+      const linkedNames = new Set(
+        (catalog?.issues || [])
+          .map((i) => (i.fileAsset?.originalFilename || "").toLowerCase())
+          .filter(Boolean)
+      );
+      const md5Seen = new Map<string, string>();
+      const next: BulkRow[] = files.map((f) => {
+        const format = detectBulkFormat(f);
+        let status: BulkRowStatus = "pending";
+        let warning: string | undefined;
+        if (format === "unknown") {
+          status = "unsupported";
+          warning = "Unsupported file type — not importable.";
+        } else if (linkedIds.has(f.id)) {
+          status = "duplicate";
+          warning = "Already linked in the catalog.";
+        } else if (f.md5Checksum && md5Seen.has(f.md5Checksum)) {
+          status = "duplicate";
+          warning = "Same file content as another file in this folder (checksum match).";
+        } else if (linkedNames.has(f.name.toLowerCase())) {
+          warning = "A file with this name is already linked — check before importing.";
+        }
+        if (f.md5Checksum && !md5Seen.has(f.md5Checksum)) md5Seen.set(f.md5Checksum, f.id);
+        return {
+          file: f,
+          format,
+          status,
+          warning,
+          selected: status === "pending",
+          issueNumber: "",
+          issueTitle: "",
+          publicationDate: "",
+          keywordsText: "",
+          volumeId: "__dest__",
+          coverBlob: null,
+          coverPage: null,
+          coverPreviewUrl: null,
+          coverUrlOverride: null,
+          suggestion: null,
+        };
+      });
+      setRows(next);
+      setFocusedId(null);
+      setSummary(null);
+      if (!next.length) setScanError("The folder is empty (or contains only subfolders — try “Include subfolders”).");
+    } catch (e) {
+      setScanError((e as Error).message);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  /* --- Step 4: analyze selected files (sequential, cancellable) --- */
+  const analyzeSelected = async () => {
+    if (processing || !catalog) return;
+    const targets = rows.filter(
+      (r) =>
+        r.selected &&
+        (r.status === "pending" || r.status === "failed" || r.status === "duplicate")
+    );
+    if (!targets.length) return;
+    cancelRef.current = false;
+    setProcessing(true);
+    const ctx = { titleName: dTitleName || undefined, seriesName: dRunName || undefined, publisherName: dPubName || undefined };
+    setProgress({ done: 0, total: targets.length, current: "" });
+    let done = 0;
+    for (const row of targets) {
+      if (cancelRef.current) break;
+      const wasDuplicate = row.status === "duplicate";
+      setProgress({ done, total: targets.length, current: row.file.name });
+      patchRow(row.file.id, { status: "processing", stage: "Validating file…", error: undefined });
+      try {
+        const s = await analyzeDriveFile(row.file, ctx, (stage) =>
+          patchRow(row.file.id, { stage })
+        );
+        const preview = s.coverBlob ? URL.createObjectURL(s.coverBlob) : null;
+        patchRow(row.file.id, {
+          status: wasDuplicate ? "duplicate" : s.confidence === "high" ? "ready" : "review",
+          stage: undefined,
+          suggestion: s,
+          issueNumber: s.issueNumber || "",
+          issueTitle: s.issueTitle,
+          publicationDate: s.publicationDate || "",
+          keywordsText: s.keywords.join("; "),
+          coverBlob: s.coverBlob,
+          coverPage: s.coverPage,
+          coverPreviewUrl: preview,
+        });
+      } catch (e) {
+        patchRow(row.file.id, {
+          status: "failed",
+          stage: undefined,
+          error: (e as Error).message || "Processing failed.",
+        });
+      }
+      done++;
+      setProgress({ done, total: targets.length, current: "" });
+    }
+    setProcessing(false);
+    setProgress(null);
+  };
+
+  const retryFailed = () => {
+    setRows((prev) =>
+      prev.map((r) => (r.status === "failed" ? { ...r, status: "pending" as BulkRowStatus, selected: true, error: undefined } : r))
+    );
+  };
+
+  /* --- focused-row cover regeneration --- */
+  const usePageAsCover = async (row: BulkRow, pageInput: string) => {
+    const page = Math.max(1, parseInt(pageInput, 10) || 1);
+    try {
+      const blob = await extractPageCoverBlob(row.file, page - 1);
+      if (!blob) return;
+      if (row.coverPreviewUrl?.startsWith("blob:")) URL.revokeObjectURL(row.coverPreviewUrl);
+      patchRow(row.file.id, {
+        coverBlob: blob,
+        coverPage: page - 1,
+        coverPreviewUrl: URL.createObjectURL(blob),
+        coverUrlOverride: null,
+      });
+    } catch {
+      /* panel stays as-is; the row warning explains failures */
+    }
+  };
+
+  /* --- Step 6: one-click import --- */
+  const doImport = async () => {
+    if (!catalog || importing || processing) return;
+    setDestError("");
+    if (!dTitleName || !dRunName) {
+      setDestError("Choose the destination first: publisher, main title and publication run (or type new names to create them).");
+      return;
+    }
+    if (!titleNew.trim() && runSel && dRun && titleSel && dRun.titleId !== titleSel) {
+      setDestError("The selected publication run belongs to a different main title — pick a run of the selected title (or create a new run).");
+      return;
+    }
+    const targets = rows.filter(
+      (r) => r.selected && r.status !== "unsupported" && r.status !== "imported" && r.status !== "skipped"
+    );
+    if (!targets.length) {
+      setDestError("Select at least one scanned comic to import.");
+      return;
+    }
+    setImporting(true);
+    try {
+      const publishersArr = [...catalog.publishers];
+      const titlesArr = [...catalog.titles];
+      const seriesArr = [...catalog.series];
+      const volumesArr = [...catalog.volumes];
+      const now = Date.now();
+
+      // Publisher (reuse by name, else create; fall back to title's / first)
+      let publisherId: string | null = null;
+      const pubName = pubNew.trim();
+      if (pubName) {
+        const found = publishersArr.find((p) => p.name.toLowerCase() === pubName.toLowerCase());
+        if (found) publisherId = found.id;
+        else {
+          publisherId = tmpId("tmp-pub");
+          publishersArr.push({ id: publisherId, slug: slugifyText(pubName), name: pubName, description: "" });
+        }
+      }
+      if (!publisherId) {
+        const existingTitle = titleNew.trim()
+          ? titlesArr.find((t) => t.name.toLowerCase() === titleNew.trim().toLowerCase())
+          : titlesArr.find((t) => t.id === titleSel);
+        publisherId = pubSel || existingTitle?.primaryPublisherId || publishersArr[0]?.id || null;
+      }
+
+      // Title (reuse by name/id, else create)
+      let titleId: string;
+      const titleName = titleNew.trim();
+      const existingTitle = titleName
+        ? titlesArr.find((t) => t.name.toLowerCase() === titleName.toLowerCase())
+        : titlesArr.find((t) => t.id === titleSel);
+      if (existingTitle) {
+        titleId = existingTitle.id;
+        if (publisherId && !existingTitle.primaryPublisherId) {
+          const ti = titlesArr.findIndex((t) => t.id === titleId);
+          titlesArr[ti] = { ...existingTitle, primaryPublisherId: publisherId };
+        }
+      } else {
+        let slug = slugifyText(titleName) || `title-${now}`;
+        let n = 2;
+        while (titlesArr.some((t) => t.slug === slug)) slug = `${slugifyText(titleName)}-${n++}`;
+        titleId = tmpId("tmp-title");
+        titlesArr.push({
+          id: titleId,
+          slug,
+          name: titleName,
+          altTitle: "",
+          description: "",
+          synopsis: "",
+          franchiseId: catalog.franchises[0]?.id || null,
+          primaryPublisherId: publisherId || publishersArr[0]?.id || null,
+          coverAssetId: null,
+          bannerUrl: null,
+          language: "en",
+          status: "published",
+          featured: false,
+          sortOrder: 0,
+          genreIds: [],
+          keywords: generateTitleKeywords({ name: titleName, publisherName: dPubName || undefined }),
+          characterNames: [],
+          creatorNames: [],
+        });
+      }
+
+      // Run (reuse by name/id, else create)
+      let runId: string;
+      const runName = runNew.trim();
+      const existingRun = runName
+        ? seriesArr.find((s) => s.titleId === titleId && s.name.toLowerCase() === runName.toLowerCase())
+        : seriesArr.find((s) => s.id === runSel);
+      if (existingRun) {
+        runId = existingRun.id;
+      } else {
+        runId = tmpId("tmp-series");
+        seriesArr.push({
+          id: runId,
+          titleId,
+          name: runName,
+          volumeNumber: null,
+          startYear: null,
+          endYear: null,
+          publisherId,
+          imprint: "",
+          format: "ongoing",
+          description: "",
+          coverAssetId: null,
+          status: "published",
+          sortOrder: seriesArr.filter((x) => x.titleId === titleId).length + 1,
+          keywords: generateSeriesKeywords({ titleName: dTitleName, seriesName: runName, publisherName: dPubName || undefined }),
+        });
+      }
+
+      // Destination volume (create if named)
+      let destVolumeId: string | null = null;
+      const destVolNameText = destVolNew.trim();
+      if (destVolNameText) {
+        const found = volumesArr.find((v) => v.seriesId === runId && v.name.toLowerCase() === destVolNameText.toLowerCase());
+        if (found) destVolumeId = found.id;
+        else {
+          destVolumeId = tmpId("tmp-vol");
+          volumesArr.push({
+            id: destVolumeId,
+            seriesId: runId,
+            name: destVolNameText,
+            volumeNumber: null,
+            description: "",
+            coverAssetId: null,
+            status: "published",
+            sortOrder: volumesArr.filter((v) => v.seriesId === runId).length + 1,
+            keywords: [destVolNameText, dTitleName, dRunName],
+          });
+        }
+      } else if (destVolSel !== "__none__") {
+        destVolumeId = destVolSel;
+      }
+
+      const genreIdByName = new Map(catalog.genres.map((g) => [g.name.toLowerCase(), g.id]));
+      const linkedIds = new Set(
+        catalog.issues
+          .map((i) => normalizeDriveRef(i.fileAsset?.externalFileId || "")?.id || i.fileAsset?.externalFileId || "")
+          .filter(Boolean)
+      );
+      const existingKeys = new Set(
+        catalog.issues.map(
+          (i) => `${i.seriesId}|${i.volumeId || ""}|${(i.issueNumber || "").trim().toLowerCase()}`
+        )
+      );
+
+      const created: IssueDef[] = [];
+      const createdKeys = new Set<string>();
+      const skipped: Array<{ name: string; reason: string }> = [];
+      const importedIds: string[] = [];
+      const skippedIds: Array<{ id: string; reason: string }> = [];
+      let coverWarnings = 0;
+
+      for (const row of targets) {
+        const num = row.issueNumber.trim();
+        let volumeId: string | null = destVolumeId;
+        if (row.volumeId === "__none__") volumeId = null;
+        else if (row.volumeId !== "__dest__") {
+          const v = volumesArr.find((x) => x.id === row.volumeId);
+          volumeId = v && v.seriesId === runId ? v.id : destVolumeId;
+        }
+        if (linkedIds.has(row.file.id)) {
+          skipped.push({ name: row.file.name, reason: "File already linked in the catalog." });
+          skippedIds.push({ id: row.file.id, reason: "Already linked in the catalog." });
+          continue;
+        }
+        if (!num) {
+          skipped.push({ name: row.file.name, reason: "Issue number missing." });
+          skippedIds.push({ id: row.file.id, reason: "Issue number missing." });
+          continue;
+        }
+        const key = `${runId}|${volumeId || ""}|${num.toLowerCase()}`;
+        if (existingKeys.has(key) || createdKeys.has(key)) {
+          skipped.push({ name: row.file.name, reason: `Issue #${num} already exists in this run${volumeId ? " / volume" : ""}.` });
+          skippedIds.push({ id: row.file.id, reason: `Issue #${num} already exists here.` });
+          continue;
+        }
+        createdKeys.add(key);
+        linkedIds.add(row.file.id);
+
+        let coverAssetId: string | null = row.coverUrlOverride;
+        if (!coverAssetId && row.coverBlob) {
+          try {
+            coverAssetId = await processCoverBlob(row.coverBlob);
+          } catch {
+            coverWarnings++;
+          }
+        }
+
+        const s = row.suggestion;
+        const rowKeywords = row.keywordsText.split(/[;,]/).map((x) => x.trim()).filter(Boolean);
+        const keywords = dedupeKeywords([
+          ...generateIssueKeywords({
+            titleName: dTitleName,
+            seriesName: dRunName,
+            issueNumber: num,
+            creatorNames: s?.creators || [],
+            characterNames: s?.characters || [],
+            genreNames: s?.genres || [],
+            storyArcs: s?.storyArcs || [],
+          }),
+          ...(dPubName ? [dPubName] : []),
+          ...rowKeywords,
+        ]);
+        const genreIds = (s?.genres || [])
+          .map((g) => genreIdByName.get(g.toLowerCase()))
+          .filter((x): x is string => Boolean(x));
+
+        created.push({
+          id: tmpId("tmp-issue"),
+          seriesId: runId,
+          volumeId,
+          issueNumber: num,
+          issueTitle: row.issueTitle.trim(),
+          publicationDate: row.publicationDate || null,
+          displayOrder: 0,
+          description: "",
+          pageCount: s?.pageCount ?? null,
+          coverAssetId,
+          status: importMode,
+          genreIds,
+          keywords,
+          characterNames: s?.characters || [],
+          creatorNames: s?.creators || [],
+          storyArcs: s?.storyArcs || [],
+          fileAsset: {
+            id: tmpId("file"),
+            externalFileId: row.file.id,
+            originalFilename: row.file.name,
+            mimeType: row.file.mimeType || "",
+            processingStatus: "ready",
+          },
+        });
+        importedIds.push(row.file.id);
+      }
+
+      // Catalog order: numeric issues ascending; specials after (never forced numeric).
+      const groups = new Map<string, IssueDef[]>();
+      for (const iss of created) {
+        const k = `${iss.seriesId}|${iss.volumeId || ""}`;
+        const arr = groups.get(k) || [];
+        arr.push(iss);
+        groups.set(k, arr);
+      }
+      for (const [k, arr] of groups) {
+        const [sid, vid] = k.split("|");
+        arr.sort((a, b) => compareIssueLabels(a.issueNumber, b.issueNumber));
+        const maxExisting = Math.max(
+          0,
+          ...catalog.issues
+            .filter((i) => i.seriesId === sid && (i.volumeId || "") === vid)
+            .map((i) => i.displayOrder || 0)
+        );
+        arr.forEach((iss, idx) => {
+          iss.displayOrder = maxExisting + 1 + idx;
+        });
+      }
+
+      await persist({
+        ...catalog,
+        publishers: publishersArr,
+        titles: titlesArr,
+        series: seriesArr,
+        volumes: volumesArr,
+        issues: [...catalog.issues, ...created],
+      });
+
+      const titleSlug = titlesArr.find((t) => t.id === titleId)?.slug || null;
+      setSummary({
+        scanned: rows.length,
+        selected: targets.length,
+        imported: created.map((c) => ({
+          label: `${dTitleName} #${c.issueNumber}${c.issueTitle ? ` — ${c.issueTitle}` : ""}`,
+          slug: titleSlug,
+        })),
+        skipped,
+        failed: rows.filter((r) => r.status === "failed").length,
+        review: targets.filter((r) => r.status === "review").length,
+        coverWarnings,
+      });
+      setRows((prev) =>
+        prev.map((r) => {
+          if (importedIds.includes(r.file.id)) return { ...r, status: "imported" as BulkRowStatus, selected: false };
+          const sk = skippedIds.find((x) => x.id === r.file.id);
+          if (sk) return { ...r, status: "skipped" as BulkRowStatus, warning: sk.reason, selected: false };
+          return r;
+        })
+      );
+    } catch (e) {
+      setDestError(`Import failed: ${(e as Error).message || "unknown error"}. No partial changes were saved beyond a single catalog save — fix the cause and import again (already-linked files are skipped automatically).`);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  /* --- derived table --- */
+  const namesCollator = useMemo(() => new Intl.Collator(undefined, { numeric: true }), []);
+  const visibleRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    let out = rows.filter((r) => !q || r.file.name.toLowerCase().includes(q));
+    if (filter === "ready") out = out.filter((r) => r.status === "ready");
+    else if (filter === "review") out = out.filter((r) => r.status === "review");
+    else if (filter === "duplicate") out = out.filter((r) => r.status === "duplicate");
+    else if (filter === "failed") out = out.filter((r) => r.status === "failed");
+    else if (filter === "unsupported") out = out.filter((r) => r.status === "unsupported");
+    else if (filter === "pdf" || filter === "cbz" || filter === "cbr") out = out.filter((r) => r.format === filter);
+    const sorted = [...out];
+    if (sortBy === "name") sorted.sort((a, b) => namesCollator.compare(a.file.name, b.file.name));
+    else if (sortBy === "issue") sorted.sort((a, b) => compareIssueLabels(a.issueNumber || a.suggestion?.issueNumber || "", b.issueNumber || b.suggestion?.issueNumber || "") || namesCollator.compare(a.file.name, b.file.name));
+    else if (sortBy === "size") sorted.sort((a, b) => (b.file.size || 0) - (a.file.size || 0));
+    else sorted.sort((a, b) => BULK_STATUS_ORDER[a.status] - BULK_STATUS_ORDER[b.status] || namesCollator.compare(a.file.name, b.file.name));
+    return sorted;
+  }, [rows, search, filter, sortBy, namesCollator]);
+
+  const focused = rows.find((r) => r.file.id === focusedId) || null;
+  const selectedCount = rows.filter((r) => r.selected).length;
+  const failedCount = rows.filter((r) => r.status === "failed").length;
+
+  const selectAllValid = () =>
+    setRows((prev) =>
+      prev.map((r) =>
+        r.status === "unsupported" || r.status === "imported" || r.status === "skipped"
+          ? { ...r, selected: false }
+          : { ...r, selected: true }
+      )
+    );
+  const clearSelection = () =>
+    setRows((prev) => prev.map((r) => ({ ...r, selected: false })));
+
+  const applyBulkKeywords = () => {
+    const extra = bulkKeywords.split(/[;,]/).map((x) => x.trim()).filter(Boolean);
+    if (!extra.length) return;
+    setRows((prev) =>
+      prev.map((r) => {
+        if (!r.selected) return r;
+        const current = r.keywordsText.split(/[;,]/).map((x) => x.trim()).filter(Boolean);
+        return { ...r, keywordsText: dedupeKeywords([...current, ...extra]).join("; ") };
+      })
+    );
+    setBulkKeywords("");
+  };
+
+  if (!catalog) return <div className="page-loading">Loading catalog…</div>;
+
+  return (
+    <div>
+      <h1 className="display admin-title">Bulk Comic Import</h1>
+      <p className="admin-sub">
+        Scan a Google Drive folder, generate real covers + metadata from the files
+        themselves, review, then import the whole run in one click. Files link by
+        their Drive reference — binaries stay in Drive.
+      </p>
+
+      <div className="dash-section">
+        <h3 className="dash-sub">1 · Destination</h3>
+        <div className="bulk-dest-grid">
+          <div className="field">
+            <label className="field-label">Publisher</label>
+            <select value={pubSel} onChange={(e) => setPubSel(e.target.value)} disabled={!!pubNew.trim()}>
+              <option value="">— select —</option>
+              {publishers.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </select>
+            <input value={pubNew} onChange={(e) => setPubNew(e.target.value)} placeholder="…or type a new publisher name" />
+          </div>
+          <div className="field">
+            <label className="field-label">Main title</label>
+            <select value={titleSel} onChange={(e) => setTitleSel(e.target.value)} disabled={!!titleNew.trim()}>
+              <option value="">— select —</option>
+              {titlesFiltered.map((t) => (
+                <option key={t.id} value={t.id}>{t.name}</option>
+              ))}
+            </select>
+            <input value={titleNew} onChange={(e) => setTitleNew(e.target.value)} placeholder="…or type a new title" />
+          </div>
+          <div className="field">
+            <label className="field-label">Publication run</label>
+            <select value={runSel} onChange={(e) => setRunSel(e.target.value)} disabled={!!runNew.trim()}>
+              <option value="">— select —</option>
+              {runsFiltered.map((s) => (
+                <option key={s.id} value={s.id}>{s.name}</option>
+              ))}
+            </select>
+            <input value={runNew} onChange={(e) => setRunNew(e.target.value)} placeholder="…or type a new run (e.g. Secret Wars (2015))" />
+          </div>
+          <div className="field">
+            <label className="field-label">Volume</label>
+            <select value={destVolSel} onChange={(e) => setDestVolSel(e.target.value)} disabled={!!destVolNew.trim()}>
+              <option value="__none__">None — issues sit directly under the run</option>
+              {volsFiltered.map((v) => (
+                <option key={v.id} value={v.id}>{v.name}</option>
+              ))}
+            </select>
+            <input value={destVolNew} onChange={(e) => setDestVolNew(e.target.value)} placeholder="…or type a new volume name" />
+          </div>
+        </div>
+        <p className="field-hint">
+          Importing into: <strong>{dPubName || "—"}</strong> → <strong>{dTitleName || "—"}</strong> →{" "}
+          <strong>{dRunName || "—"}</strong>
+          {dVolName ? <> → <strong>{dVolName}</strong></> : " → (no volume)"}
+        </p>
+      </div>
+
+      <div className="dash-section">
+        <h3 className="dash-sub">2 · Google Drive folder</h3>
+        <div className="bulk-scan-row">
+          <input
+            value={folderRef}
+            onChange={(e) => setFolderRef(e.target.value)}
+            placeholder="https://drive.google.com/drive/folders/…"
+            className="bulk-scan-input"
+          />
+          <label className="bulk-check">
+            <input type="checkbox" checked={recursive} onChange={(e) => setRecursive(e.target.checked)} />
+            Include subfolders
+          </label>
+          <button className="dash-save" onClick={() => void scan()} disabled={scanning || processing || !folderRef.trim()}>
+            {scanning ? "Scanning…" : "Scan Folder"}
+          </button>
+        </div>
+        <p className="field-hint">
+          Listing runs server-side with the <code>DRIVE_API_KEY</code> environment variable — the
+          folder must be shared so that key can read it. No comic files are downloaded during the scan.
+        </p>
+        {scanError && <p className="bulk-error">{scanError}</p>}
+      </div>
+
+      {rows.length > 0 && (
+        <>
+          <div className="dash-section">
+            <h3 className="dash-sub">3 · Discovered comics ({rows.length})</h3>
+            <div className="bulk-toolbar">
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search filenames…"
+                className="bulk-search"
+              />
+              <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter">
+                <option value="all">All files</option>
+                <option value="ready">Ready</option>
+                <option value="review">Needs review</option>
+                <option value="duplicate">Duplicates</option>
+                <option value="failed">Failed</option>
+                <option value="unsupported">Unsupported</option>
+                <option value="pdf">PDF only</option>
+                <option value="cbz">CBZ only</option>
+                <option value="cbr">CBR only</option>
+              </select>
+              <select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)} aria-label="Sort">
+                <option value="issue">Sort: issue number</option>
+                <option value="name">Sort: filename</option>
+                <option value="size">Sort: size</option>
+                <option value="status">Sort: status</option>
+              </select>
+              <button className="drive-unlink" onClick={selectAllValid}>Select all valid</button>
+              <button className="drive-unlink" onClick={clearSelection}>Clear selection</button>
+              <span className="field-hint">{selectedCount} selected · showing {visibleRows.length}</span>
+            </div>
+
+            <div className="bulk-toolbar">
+              <button className="dash-save" onClick={() => void analyzeSelected()} disabled={processing || importing || selectedCount === 0}>
+                {processing ? "Generating metadata…" : "Generate Metadata for Selected"}
+              </button>
+              {processing && (
+                <button className="drive-unlink" onClick={() => { cancelRef.current = true; }}>
+                  Cancel
+                </button>
+              )}
+              {failedCount > 0 && !processing && (
+                <button className="drive-unlink" onClick={retryFailed}>
+                  Retry failed ({failedCount})
+                </button>
+              )}
+              <input
+                value={bulkKeywords}
+                onChange={(e) => setBulkKeywords(e.target.value)}
+                placeholder="Bulk keywords (semicolon-separated)…"
+                className="bulk-search"
+              />
+              <button className="drive-unlink" onClick={applyBulkKeywords} disabled={!bulkKeywords.trim() || selectedCount === 0}>
+                Apply to selected
+              </button>
+            </div>
+            {progress && (
+              <div className="bulk-progress">
+                <div className="book-skeleton-bar bulk-progress-bar">
+                  <span style={{ width: `${progress.total ? Math.round((progress.done / progress.total) * 100) : 0}%` }} />
+                </div>
+                <span className="field-hint">
+                  {progress.done} / {progress.total} processed{progress.current ? ` — ${progress.current}` : ""}
+                </span>
+              </div>
+            )}
+
+            <table className="admin-table bulk-table">
+              <thead>
+                <tr>
+                  <th></th><th>Cover</th><th>Filename</th><th>Format</th><th>Size</th>
+                  <th>Issue #</th><th>Title</th><th>Date</th><th>Pages</th><th>Status</th><th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleRows.map((r) => {
+                  const pill = bulkPill(r.status, r.stage);
+                  const editable = r.status !== "unsupported" && r.status !== "imported" && r.status !== "skipped";
+                  const preview = r.coverUrlOverride || r.coverPreviewUrl;
+                  return (
+                    <tr key={r.file.id} className={focusedId === r.file.id ? "bulk-row-focused" : ""}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={r.selected}
+                          disabled={!editable}
+                          onChange={(e) => patchRow(r.file.id, { selected: e.target.checked })}
+                          aria-label={`Select ${r.file.name}`}
+                        />
+                      </td>
+                      <td>
+                        {preview ? (
+                          <img className="bulk-thumb" src={preview} alt="" />
+                        ) : (
+                          <span className="bulk-fmt">{r.format === "unknown" ? "—" : r.format.toUpperCase()}</span>
+                        )}
+                      </td>
+                      <td className="cell-strong bulk-filename">
+                        {r.file.name}
+                        {r.warning && <span className="field-hint bulk-warn"> {r.warning}</span>}
+                        {r.error && <span className="bulk-warn"> {r.error}</span>}
+                      </td>
+                      <td>{r.format === "unknown" ? "—" : r.format.toUpperCase()}</td>
+                      <td>{r.file.size ? formatBytes(r.file.size) : "—"}</td>
+                      <td>
+                        <input
+                          className="bulk-num"
+                          value={r.issueNumber}
+                          disabled={!editable}
+                          onChange={(e) => patchRow(r.file.id, { issueNumber: e.target.value })}
+                          placeholder="?"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="bulk-title-input"
+                          value={r.issueTitle}
+                          disabled={!editable}
+                          onChange={(e) => patchRow(r.file.id, { issueTitle: e.target.value })}
+                          placeholder="(suggested title)"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="date"
+                          className="bulk-date"
+                          value={r.publicationDate}
+                          disabled={!editable}
+                          onChange={(e) => patchRow(r.file.id, { publicationDate: e.target.value })}
+                        />
+                      </td>
+                      <td>{r.suggestion?.pageCount ?? "—"}</td>
+                      <td><span className={pill.cls}>{pill.label}</span></td>
+                      <td>
+                        <button className="drive-unlink" onClick={() => setFocusedId(focusedId === r.file.id ? null : r.file.id)}>
+                          Review
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {visibleRows.length === 0 && (
+                  <tr><td colSpan={11} className="cell-mono">No files match the current search/filter.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {focused && (
+            <div className="dash-section bulk-editor">
+              <h3 className="dash-sub">Review — {focused.file.name}</h3>
+              <div className="bulk-editor-grid">
+                <div className="bulk-editor-cover">
+                  {(focused.coverUrlOverride || focused.coverPreviewUrl) ? (
+                    <img src={focused.coverUrlOverride || focused.coverPreviewUrl || ""} alt="Cover preview" />
+                  ) : (
+                    <div className="bulk-fmt bulk-fmt-lg">{focused.format === "unknown" ? "—" : focused.format.toUpperCase()}</div>
+                  )}
+                  <div className="bulk-cover-actions">
+                    <input
+                      key={`${focused.file.id}-${focused.coverPage ?? ""}`}
+                      type="number"
+                      min={1}
+                      defaultValue={(focused.coverPage ?? 0) + 1}
+                      className="bulk-num"
+                      aria-label="Cover page number"
+                      id="bulk-cover-page"
+                    />
+                    <button className="drive-unlink" onClick={() => {
+                      const el = document.getElementById("bulk-cover-page") as HTMLInputElement | null;
+                      void usePageAsCover(focused, el?.value || "1");
+                    }}>
+                      Use page as cover
+                    </button>
+                    <label className="drive-unlink bulk-upload-label">
+                      Upload cover image
+                      <input
+                        type="file"
+                        accept="image/*"
+                        hidden
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          try {
+                            const url = await processCoverFile(f);
+                            patchRow(focused.file.id, { coverUrlOverride: url });
+                          } catch {
+                            /* keep panel state as-is */
+                          }
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {focused.suggestion && (
+                    <p className="field-hint">
+                      Confidence: <strong>{focused.suggestion.confidence}</strong>
+                      {focused.suggestion.coverPage !== null && focused.suggestion.coverPage !== undefined
+                        ? ` · cover from page ${focused.suggestion.coverPage + 1}`
+                        : ""}
+                      <br />Sources: {focused.suggestion.sources.join(", ") || "filename"}
+                    </p>
+                  )}
+                </div>
+                <div className="bulk-editor-fields">
+                  <div className="field">
+                    <label className="field-label">Volume for this issue</label>
+                    <select value={focused.volumeId} onChange={(e) => patchRow(focused.file.id, { volumeId: e.target.value })}>
+                      <option value="__dest__">Destination volume{dVolName ? ` (${dVolName})` : ""}</option>
+                      <option value="__none__">None — directly under the run</option>
+                      {volsFiltered.filter((v) => v.id !== destVolSel).map((v) => (
+                        <option key={v.id} value={v.id}>{v.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <KeywordEditor
+                    label="Keywords"
+                    value={focused.keywordsText.split(/[;,]/).map((x) => x.trim()).filter(Boolean)}
+                    onChange={(kws) => patchRow(focused.file.id, { keywordsText: kws.join("; ") })}
+                    suggestions={focused.suggestion?.keywords || []}
+                    registry={(catalog?.keywords || []).map((k) => k.name)}
+                  />
+                  {focused.suggestion && (focused.suggestion.creators.length > 0 || focused.suggestion.characters.length > 0 || focused.suggestion.genres.length > 0) && (
+                    <p className="field-hint">
+                      {focused.suggestion.creators.length > 0 && <>Creators: {focused.suggestion.creators.join(", ")}<br /></>}
+                      {focused.suggestion.characters.length > 0 && <>Characters: {focused.suggestion.characters.join(", ")}<br /></>}
+                      {focused.suggestion.genres.length > 0 && <>Genres in file: {focused.suggestion.genres.join(", ")}</>}
+                    </p>
+                  )}
+                  {focused.suggestion && focused.suggestion.warnings.length > 0 && (
+                    <div className="bulk-warnings">
+                      {focused.suggestion.warnings.map((w, i) => (
+                        <p key={i} className="bulk-warn"><AlertTriangle size={13} /> {w}</p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="dash-section bulk-import-bar">
+            <h3 className="dash-sub">4 · Import</h3>
+            <div className="bulk-import-row">
+              <label className="bulk-check">
+                <input type="radio" name="bulk-import-mode" checked={importMode === "draft"} onChange={() => setImportMode("draft")} />
+                Import as Draft
+              </label>
+              <label className="bulk-check">
+                <input type="radio" name="bulk-import-mode" checked={importMode === "published"} onChange={() => setImportMode("published")} />
+                Import and Publish
+              </label>
+              <button className="dash-save" onClick={() => void doImport()} disabled={importing || processing || selectedCount === 0}>
+                {importing ? "Importing…" : `Import Selected Comics (${selectedCount})`}
+              </button>
+            </div>
+            {destError && <p className="bulk-error">{destError}</p>}
+          </div>
+
+          {summary && (
+            <div className="dash-section bulk-summary">
+              <h3 className="dash-sub">Import summary</h3>
+              <p>
+                Scanned <strong>{summary.scanned}</strong> · selected <strong>{summary.selected}</strong> · imported{" "}
+                <strong>{summary.imported.length}</strong> · skipped duplicates/problems <strong>{summary.skipped.length}</strong> · still
+                failed <strong>{summary.failed}</strong> · imported needing review <strong>{summary.review}</strong>
+                {summary.coverWarnings > 0 ? ` · cover uploads failed for ${summary.coverWarnings} (issues imported without covers)` : ""}
+              </p>
+              {summary.imported.length > 0 && (
+                <ul className="bulk-summary-list">
+                  {summary.imported.map((it, i) => (
+                    <li key={i}>
+                      {it.slug ? <a href={`/title/${it.slug}`} target="_blank" rel="noreferrer">{it.label}</a> : it.label}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {summary.skipped.length > 0 && (
+                <ul className="bulk-summary-list">
+                  {summary.skipped.map((s, i) => (
+                    <li key={i}><span className="bulk-warn">{s.name}</span> — {s.reason}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 
 /* ---------------- Analytics ---------------- */
 

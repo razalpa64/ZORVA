@@ -16,7 +16,7 @@ await build({
   define: { "import.meta.env": "{}" },
 });
 const drive = await import("./_drivetest/drive.mjs");
-const { planChunks, normalizeDriveRef, fetchDriveFile, DRIVE_CHUNK_SIZE, sniffComicKind, clearDriveMetaCache } = drive;
+const { planChunks, normalizeDriveRef, fetchDriveFile, DRIVE_CHUNK_SIZE, sniffComicKind, clearDriveMetaCache, normalizeDriveFolderRef, fetchDriveFolder } = drive;
 
 const handlerMod = await import("../api/drive.js");
 const handler = handlerMod.default;
@@ -199,6 +199,68 @@ globalThis.fetch = upstream("honor");
   ok("handler meta range honored", res.statusCode === 200 && j?.rangeSupported === true && j?.size === 1000, JSON.stringify(j));
 }
 
+/* ------------------------------------------------ folder listing (server) */
+{
+  const FOLDER1 = "folderAAAAAAAAAAAAAAAAAAAA";
+  const FOLDER2 = "folderBBBBBBBBBBBBBBBB";
+  const file = (id, name, mimeType, extra = {}) => ({
+    id, name, mimeType, size: "12345", modifiedTime: "2026-01-01T00:00:00.000Z", md5Checksum: "abc123", ...extra,
+  });
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url));
+    const q = u.searchParams.get("q") || "";
+    const token = u.searchParams.get("pageToken");
+    if (q.includes(FOLDER2)) {
+      return Response.json({ files: [file("fileC000000000000000000001", "Secret Wars 003.cbz", "application/x-cbz")] });
+    }
+    if (q.includes(FOLDER1)) {
+      if (!token) {
+        return Response.json({
+          files: [
+            file("fileA000000000000000000001", "Secret Wars 001.cbz", "application/x-cbz"),
+            file(FOLDER2, "Subfolder", "application/vnd.google-apps.folder"),
+          ],
+          nextPageToken: "tok2",
+        });
+      }
+      return Response.json({ files: [file("fileB000000000000000000001", "Secret Wars 002.pdf", "application/pdf")] });
+    }
+    return Response.json({ files: [] });
+  };
+
+  // Without a server key: honest 501, no upstream call.
+  delete process.env.DRIVE_API_KEY;
+  {
+    const res = await callHandler(`/api/drive?folder=${FOLDER1}`);
+    let j = null;
+    try { j = JSON.parse(res.bodyText()); } catch {}
+    ok("folder no-key 501", res.statusCode === 501 && String(j?.error || "").includes("DRIVE_API_KEY"), `${res.statusCode} ${JSON.stringify(j)}`);
+  }
+
+  process.env.DRIVE_API_KEY = "test-key";
+  {
+    const res = await callHandler(`/api/drive?folder=${FOLDER1}`);
+    let j = null;
+    try { j = JSON.parse(res.bodyText()); } catch {}
+    ok(
+      "folder list paginates, folders excluded",
+      res.statusCode === 200 && j?.files?.length === 2 && j.files[0].name === "Secret Wars 001.cbz" && j.files[1].name === "Secret Wars 002.pdf" && j.files[0].md5Checksum === "abc123",
+      JSON.stringify(j)
+    );
+  }
+  {
+    const res = await callHandler(`/api/drive?folder=${FOLDER1}&recursive=1`);
+    let j = null;
+    try { j = JSON.parse(res.bodyText()); } catch {}
+    ok("folder recursive includes subfolder", res.statusCode === 200 && j?.files?.length === 3 && j.files.some((f) => f.name.includes("003")), JSON.stringify(j));
+  }
+  {
+    const res = await callHandler(`/api/drive?folder=bad!`);
+    ok("folder bad id 400", res.statusCode === 400);
+  }
+  delete process.env.DRIVE_API_KEY;
+}
+
 /* ------------------------------------------------ client chunked download (integration) */
 {
   const TOTAL = 25 * 1024 * 1024 + 777;
@@ -341,6 +403,29 @@ const IDX = "directtestid1234567890abcde";
   clearDriveMetaCache();
   const blob = await fetchDriveFile(IDX, "truncated.cbr");
   ok("truncated direct rejected, proxy rescued", await blobMatches(blob, DATA, [4, TOTAL - 1]));
+}
+
+/* ------------------------------------------------ client folder helpers */
+ok("folder ref: folders url", normalizeDriveFolderRef(`https://drive.google.com/drive/folders/${ID28}?usp=sharing`)?.id === ID28);
+ok("folder ref: u/0 url", normalizeDriveFolderRef(`https://drive.google.com/drive/u/0/folders/${ID28}`)?.id === ID28);
+ok("folder ref: bare id", normalizeDriveFolderRef(ID28)?.id === ID28);
+ok("folder ref: file url rejected", normalizeDriveFolderRef(`https://drive.google.com/file/d/${ID28}/view`) === null);
+{
+  clearDriveMetaCache();
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("folder=")) {
+      return Response.json({
+        files: [
+          { id: "f1", name: "A 001.cbz", mimeType: "application/x-cbz", size: 111, md5Checksum: "m1" },
+          { id: "f2", name: "notes.txt" },
+          { bad: true },
+        ],
+      });
+    }
+    return new Response("no", { status: 500 });
+  };
+  const files = await fetchDriveFolder(`https://drive.google.com/drive/folders/${ID28}`, { recursive: true });
+  ok("fetchDriveFolder parses + filters shape", files.length === 2 && files[0].size === 111 && files[0].md5Checksum === "m1", JSON.stringify(files));
 }
 
 globalThis.fetch = realFetch;

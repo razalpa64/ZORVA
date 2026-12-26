@@ -10,7 +10,7 @@ import {
   rasterizeToCanvas,
 } from "./comicSource";
 import { naturalCompare } from "./naturalSort";
-import { openZipRange } from "./zipRange";
+import { openZipRange, type ZipRangeArchive } from "./zipRange";
 import type { RangeFetcher } from "./rangeFetch";
 
 const MAX_PAGE_DIM = 1800;
@@ -68,7 +68,7 @@ async function decodeViaImageElement(
 }
 
 /** Decode raw bytes into a canvas at a capped resolution. */
-async function decodeToCanvas(
+export async function decodeToCanvas(
   bytes: Uint8Array
 ): Promise<{ canvas: HTMLCanvasElement; width: number; height: number }> {
   const blob = new Blob([bytes as BlobPart], { type: sniffImageMime(bytes) });
@@ -153,8 +153,8 @@ export async function openCbz(blob: Blob): Promise<ComicDocument> {
  * pages actually read. First page costs ~100 KB of transfer instead
  * of the whole archive (when the server honors Range).
  */
-export async function openCbzRange(fetcher: RangeFetcher): Promise<ComicDocument> {
-  const archive = await openZipRange(fetcher);
+/** Build a lazy ComicDocument over an already-indexed range archive. */
+export async function docFromZipArchive(archive: ZipRangeArchive): Promise<ComicDocument> {
   const order = archive.entries
     .map((e, i) => i)
     .filter((i) => !archive.entries[i].isDirectory && isImage(archive.entries[i].name))
@@ -164,6 +164,10 @@ export async function openCbzRange(fetcher: RangeFetcher): Promise<ComicDocument
     );
   if (!order.length) throw new Error("No images found in archive.");
   return makeDocument(order.length, (i) => archive.getEntryBytes(order[i]));
+}
+
+export async function openCbzRange(fetcher: RangeFetcher): Promise<ComicDocument> {
+  return docFromZipArchive(await openZipRange(fetcher));
 }
 
 export async function openCbr(blob: Blob): Promise<ComicDocument> {

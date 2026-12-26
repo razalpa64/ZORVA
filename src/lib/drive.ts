@@ -582,6 +582,7 @@ export interface DriveMeta {
   size?: number;
   mimeType?: string;
   modifiedTime?: string;
+  md5Checksum?: string;
   /** True when the proxy's upstream honors HTTP Range (206). */
   rangeSupported?: boolean;
 }
@@ -610,12 +611,15 @@ function parseMetaJson(j: Record<string, unknown>): DriveMeta | null {
     typeof j.rangeSupported === "boolean" ? j.rangeSupported : undefined;
   const modifiedTime =
     typeof j.modifiedTime === "string" ? j.modifiedTime : undefined;
+  const md5Checksum =
+    typeof j.md5Checksum === "string" ? j.md5Checksum : undefined;
   if (!name && !size && !mimeType) return null;
   return {
     name,
     size: size !== undefined && Number.isFinite(size) ? size : undefined,
     mimeType,
     modifiedTime,
+    md5Checksum,
     rangeSupported,
   };
 }
@@ -677,4 +681,75 @@ export function normalizeDriveRef(input: string): { id: string } | null {
   const m3 = trimmed.match(/[?&]id=([0-9A-Za-z_-]{25,40})/);
   if (m3) return { id: m3[1] };
   return null;
+}
+
+export interface DriveFolderFile {
+  id: string;
+  name: string;
+  mimeType?: string;
+  size?: number;
+  modifiedTime?: string;
+  md5Checksum?: string;
+}
+
+/**
+ * Validate a Drive folder reference. Accepts `/drive/folders/<id>`
+ * URLs (incl. `/drive/u/0/folders/<id>`) and bare 25–40 char ids.
+ * Listing itself happens server-side (`?folder=` on /api/drive with
+ * the server API key) — the browser never sees credentials.
+ */
+export function normalizeDriveFolderRef(input: string): { id: string } | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  if (/^[0-9A-Za-z_-]{25,40}$/.test(trimmed)) return { id: trimmed };
+  const m = trimmed.match(/\/folders\/([0-9A-Za-z_-]{25,40})/);
+  if (m) return { id: m[1] };
+  return null;
+}
+
+/**
+ * List a Drive folder's files (metadata only) via the same-origin
+ * function. Throws a specific error when the server has no API key
+ * configured, the folder is inaccessible, or Drive rate-limits.
+ */
+export async function fetchDriveFolder(
+  ref: string,
+  opts: { recursive?: boolean } = {}
+): Promise<DriveFolderFile[]> {
+  const folderId = normalizeDriveFolderRef(ref)?.id;
+  if (!folderId) {
+    throw new Error(
+      "That doesn't look like a Google Drive folder link. Paste a link like https://drive.google.com/drive/folders/…"
+    );
+  }
+  const base = DRIVE_PROXY || "/api/drive";
+  const url = `${base}?folder=${encodeURIComponent(folderId)}${
+    opts.recursive ? "&recursive=1" : ""
+  }`;
+  const res = await fetchWithHeaderTimeout(url, {}, 60_000);
+  if (!res.ok) {
+    const msg = await errorMessageFrom(res);
+    throw new Error(
+      msg || `Folder scan failed (HTTP ${res.status}).`
+    );
+  }
+  const j = (await res.json()) as { files?: unknown };
+  if (!Array.isArray(j.files)) {
+    throw new Error("Folder scan returned an unexpected response.");
+  }
+  const out: DriveFolderFile[] = [];
+  for (const raw of j.files as Array<Record<string, unknown>>) {
+    if (typeof raw?.id !== "string" || typeof raw?.name !== "string") continue;
+    out.push({
+      id: raw.id,
+      name: raw.name,
+      mimeType: typeof raw.mimeType === "string" ? raw.mimeType : undefined,
+      size: typeof raw.size === "number" ? raw.size : undefined,
+      modifiedTime:
+        typeof raw.modifiedTime === "string" ? raw.modifiedTime : undefined,
+      md5Checksum:
+        typeof raw.md5Checksum === "string" ? raw.md5Checksum : undefined,
+    });
+  }
+  return out;
 }
