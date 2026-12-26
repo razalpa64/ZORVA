@@ -217,6 +217,7 @@ export async function getCatalog(): Promise<Catalog> {
         externalFileId: (f.external_file_id as string) || "",
         originalFilename: (f.original_filename as string) || "comic",
         mimeType: (f.mime_type as string) || "",
+        processingStatus: (f.processing_status as string) || null,
       });
     }
 
@@ -558,6 +559,7 @@ export async function saveCatalog(rawCatalog: LocalCatalog) {
   const hasTitleExtras = !(await sb.from("titles").select("banner_asset_id").limit(1)).error;
   const hasSeriesImprint = !(await sb.from("series").select("imprint").limit(1)).error;
   const hasIssueVolume = !(await sb.from("issues").select("volume_id").limit(1)).error;
+  const hasFileStatus = !(await sb.from("file_assets").select("processing_status").limit(1)).error;
 
   // --- Titles -------------------------------------------------------------
   const titleIdMap = new Map<string, string>();
@@ -777,6 +779,9 @@ export async function saveCatalog(rawCatalog: LocalCatalog) {
         external_file_id: i.fileAsset.externalFileId,
         original_filename: i.fileAsset.originalFilename || null,
         mime_type: i.fileAsset.mimeType || null,
+        ...(hasFileStatus
+          ? { processing_status: i.fileAsset.processingStatus || "pending" }
+          : {}),
       });
     }
   }

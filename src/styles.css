@@ -1730,3 +1730,84 @@ button.hero-tile { padding: 0; font: inherit; text-align: left; }
   .admin-shell { grid-template-columns: 1fr; }
   .admin-nav { border-right: none; border-bottom: 2px solid rgba(243, 239, 227, 0.14); }
 }
+
+/* --- Streaming book skeleton (instant reader shell while the document
+      indexes / first pages stream in) --- */
+.book-skeleton-wrap {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  background: #171410;
+  color: #f3efe3;
+  padding: 24px;
+  position: relative;
+}
+.book-skeleton-back { position: absolute; top: 16px; left: 16px; }
+.book-skeleton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  filter: drop-shadow(0 24px 48px rgba(0, 0, 0, 0.5));
+}
+.book-skeleton-cover {
+  height: min(62dvh, 520px);
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 2px 6px 6px 2px;
+}
+.book-skeleton-pages {
+  display: flex;
+  height: min(56dvh, 440px);
+  aspect-ratio: 16 / 10;
+  background: #efe9d8;
+  border-radius: 4px 10px 10px 4px;
+  overflow: hidden;
+}
+.book-skeleton-page { flex: 1; }
+.book-skeleton-spine {
+  width: 16px;
+  background: #d9d1ba;
+  box-shadow: inset 3px 0 6px rgba(23, 20, 16, 0.35),
+    inset -3px 0 6px rgba(23, 20, 16, 0.35);
+}
+.book-skeleton-status { font-size: 15px; letter-spacing: 0.02em; }
+.book-skeleton-bar {
+  width: min(320px, 70vw);
+  height: 4px;
+  background: rgba(243, 239, 227, 0.18);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.book-skeleton-bar span {
+  display: block;
+  height: 100%;
+  background: #ff4b00;
+  transition: width 0.3s ease;
+}
+
+/* --- Drive processing status pill --- */
+.proc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid #d8d0ba;
+  background: #eae3cf;
+  color: #171410;
+  white-space: nowrap;
+}
+.proc-pill::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9a917c;
+}
+.proc-ready::before { background: #2e7d32; }
+.proc-failed::before { background: #b3261e; }
+.proc-working::before { background: #e65100; }

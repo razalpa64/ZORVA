@@ -951,3 +951,21 @@ create policy "covers_admin_update" on storage.objects
 drop policy if exists "covers_admin_delete" on storage.objects;
 create policy "covers_admin_delete" on storage.objects
   for delete using (bucket_id = 'covers' and public.is_admin());
+
+-- =============================================================================
+-- STREAMING / PROCESSING ADDITIONS (mirrors sql/migration-streaming-processing.sql)
+-- =============================================================================
+alter table public.file_assets
+  add column if not exists processing_status text not null default 'pending';
+
+do $$
+begin
+  alter table public.file_assets
+    add constraint file_assets_processing_status_check
+    check (processing_status in (
+      'pending', 'validating', 'indexing', 'processing', 'generating-thumbnail',
+      'ready', 'failed', 'skipped'
+    ));
+exception
+  when duplicate_object then null;
+end $$;

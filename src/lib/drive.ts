@@ -43,6 +43,14 @@ const HEADER_TIMEOUT_MS = 30_000;
 
 export type DriveDownloadProgress = (loaded: number, total?: number) => void;
 
+/** Public direct-download URL for a Drive file id (confirm=t bypasses
+ *  the large-file confirmation interstitial). */
+export function directDriveUrl(id: string): string {
+  return `https://drive.usercontent.google.com/download?id=${encodeURIComponent(
+    id
+  )}&export=download&confirm=t`;
+}
+
 /** True when an explicit Drive streaming/metadata proxy backend is configured. */
 export function isDriveProxyConfigured(): boolean {
   return Boolean(DRIVE_PROXY);
@@ -128,6 +136,7 @@ async function isValidCachedBlob(
 /** Drop any cached copy of a file (both cache namespaces). */
 export async function evictDriveCache(idOrRef: string): Promise<void> {
   const id = normalizeDriveRef(idOrRef)?.id || idOrRef;
+  metaCache.delete(id);
   try {
     if (typeof indexedDB === "undefined") return;
     const { del } = await import("idb-keyval");
@@ -379,9 +388,7 @@ async function downloadDirect(
   metaSize: number | undefined,
   onProgress?: DriveDownloadProgress
 ): Promise<Blob> {
-  const url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(
-    id
-  )}&export=download&confirm=t`;
+  const url = directDriveUrl(id);
   const chunkSize =
     metaSize && metaSize > 128 * 1024 * 1024 ? 16 * 1024 * 1024 : DRIVE_CHUNK_SIZE;
   const firstEnd = metaSize ? Math.min(chunkSize, metaSize) - 1 : chunkSize - 1;
@@ -574,6 +581,7 @@ export interface DriveMeta {
   name?: string;
   size?: number;
   mimeType?: string;
+  modifiedTime?: string;
   /** True when the proxy's upstream honors HTTP Range (206). */
   rangeSupported?: boolean;
 }
@@ -600,13 +608,25 @@ function parseMetaJson(j: Record<string, unknown>): DriveMeta | null {
         : undefined;
   const rangeSupported =
     typeof j.rangeSupported === "boolean" ? j.rangeSupported : undefined;
+  const modifiedTime =
+    typeof j.modifiedTime === "string" ? j.modifiedTime : undefined;
   if (!name && !size && !mimeType) return null;
   return {
     name,
     size: size !== undefined && Number.isFinite(size) ? size : undefined,
     mimeType,
+    modifiedTime,
     rangeSupported,
   };
+}
+
+/* Session metadata cache: repeated opens/checks for the same file
+ * must not re-probe Google every time. Short TTL; failures uncached. */
+const metaCache = new Map<string, { meta: DriveMeta; ts: number }>();
+const META_TTL_MS = 5 * 60_000;
+
+export function clearDriveMetaCache(): void {
+  metaCache.clear();
 }
 
 /**
@@ -618,6 +638,8 @@ export async function fetchDriveMeta(
   externalFileId: string
 ): Promise<DriveMeta | null> {
   const id = normalizeDriveRef(externalFileId)?.id || externalFileId;
+  const hit = metaCache.get(id);
+  if (hit && Date.now() - hit.ts < META_TTL_MS) return hit.meta;
   const bases = DRIVE_PROXY
     ? [`${DRIVE_PROXY}?id=${encodeURIComponent(id)}&meta=1`]
     : [`/api/drive?id=${encodeURIComponent(id)}&meta=1`];
@@ -628,7 +650,10 @@ export async function fetchDriveMeta(
       const ct = res.headers.get("content-type") || "";
       if (ct.includes("text/html")) continue; // SPA shell in dev — not metadata
       const meta = parseMetaJson((await res.json()) as Record<string, unknown>);
-      if (meta) return meta;
+      if (meta) {
+        metaCache.set(id, { meta, ts: Date.now() });
+        return meta;
+      }
     } catch {
       /* try next / give up */
     }

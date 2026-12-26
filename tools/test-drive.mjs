@@ -16,7 +16,7 @@ await build({
   define: { "import.meta.env": "{}" },
 });
 const drive = await import("./_drivetest/drive.mjs");
-const { planChunks, normalizeDriveRef, fetchDriveFile, DRIVE_CHUNK_SIZE, sniffComicKind } = drive;
+const { planChunks, normalizeDriveRef, fetchDriveFile, DRIVE_CHUNK_SIZE, sniffComicKind, clearDriveMetaCache } = drive;
 
 const handlerMod = await import("../api/drive.js");
 const handler = handlerMod.default;
@@ -229,6 +229,7 @@ globalThis.fetch = upstream("honor");
     });
   };
   let lastLoaded = 0, lastTotal = 0, progressCalls = 0;
+  clearDriveMetaCache();
   const blob = await fetchDriveFile("testfileid1234567890abcde", "big.cbr", (loaded, total) => {
     progressCalls++;
     lastLoaded = loaded;
@@ -273,6 +274,7 @@ const IDX = "directtestid1234567890abcde";
       headers: { "content-type": "application/octet-stream", "content-length": String(TOTAL) },
     });
   };
+  clearDriveMetaCache();
   const blob = await fetchDriveFile(IDX, "stream.cbr");
   ok("direct 200-stream size+bytes", await blobMatches(blob, DATA, [4, 1000, TOTAL - 1]));
 }
@@ -304,6 +306,7 @@ const IDX = "directtestid1234567890abcde";
       },
     });
   };
+  clearDriveMetaCache();
   const blob = await fetchDriveFile(IDX, "fallback.cbr");
   ok("direct HTML -> proxy chunked bytes", apiHits > 0 && (await blobMatches(blob, DATA, [4, DRIVE_CHUNK_SIZE + 9, TOTAL - 1])));
 }
@@ -335,6 +338,7 @@ const IDX = "directtestid1234567890abcde";
       },
     });
   };
+  clearDriveMetaCache();
   const blob = await fetchDriveFile(IDX, "truncated.cbr");
   ok("truncated direct rejected, proxy rescued", await blobMatches(blob, DATA, [4, TOTAL - 1]));
 }

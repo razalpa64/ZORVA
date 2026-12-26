@@ -81,6 +81,19 @@ export async function processCoverFile(file: File): Promise<string> {
   return canvas.toDataURL("image/jpeg", 0.82);
 }
 
+/**
+ * Process an in-memory image blob (e.g. a generated cover frame) the
+ * same way as an uploaded file: downscale → JPEG → covers bucket (or
+ * data URL fallback).
+ */
+export async function processCoverBlob(blob: Blob): Promise<string> {
+  const file =
+    blob instanceof File
+      ? blob
+      : new File([blob], "cover.jpg", { type: blob.type || "image/jpeg" });
+  return processCoverFile(file);
+}
+
 export function isUsableImageUrl(v: string | null | undefined): boolean {
   return typeof v === "string" && /^(https?:|data:image)/i.test(v.trim());
 }

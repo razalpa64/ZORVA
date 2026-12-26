@@ -36,9 +36,12 @@ import {
 import {
   normalizeDriveRef,
   fetchDriveMeta,
-  isDriveProxyConfigured,
+  evictDriveCache,
   type DriveMeta,
 } from "../lib/drive";
+import { openDriveComic } from "../lib/driveOpen";
+import { makeCoverThumb } from "../lib/loader";
+import { processCoverBlob } from "../lib/coverUpload";
 import { local, isSupabaseConfigured, slugifyText } from "../lib/store";
 import type { IssueDef, SeriesDef, TitleDef, VolumeDef } from "../lib/store";
 import {
@@ -2578,6 +2581,93 @@ function DriveManager() {
     setCatalog(await getCatalog());
   };
 
+  /* Background processing: validate -> index (page count) -> cover ->
+     ready. Runs after linking without blocking the admin flow; the
+     file stays linked and readable even if processing fails (the
+     status pill + Retry button below surface the failure honestly). */
+  const [processingId, setProcessingId] = useState<string | null>(null);
+
+  const applyIssuePatch = async (
+    issueId: string,
+    patch: { status?: string; pageCount?: number | null; coverAssetId?: string | null }
+  ) => {
+    const fresh = await getCatalog();
+    const issues2 = fresh.issues.map((i) =>
+      i.id !== issueId || !i.fileAsset
+        ? i
+        : {
+            ...i,
+            pageCount: patch.pageCount ?? i.pageCount,
+            coverAssetId: patch.coverAssetId ?? i.coverAssetId,
+            fileAsset: {
+              ...i.fileAsset,
+              processingStatus: patch.status ?? i.fileAsset.processingStatus ?? null,
+            },
+          }
+    );
+    await persist({ ...fresh, issues: issues2 });
+  };
+
+  const runProcessing = async (hintId: string, fileRef: string) => {
+    if (processingId) return;
+    setProcessingId(hintId);
+    try {
+      // Create-&-link passes a temporary id; resolve it after persist.
+      const fresh0 = await getCatalog();
+      const found =
+        fresh0.issues.find((x) => x.id === hintId) ||
+        fresh0.issues.find(
+          (x) =>
+            x.fileAsset?.externalFileId === fileRef ||
+            normalizeDriveRef(x.fileAsset?.externalFileId || "")?.id === fileRef
+        );
+      if (!found) return;
+      const issueId = found.id;
+      setProcessingId(issueId);
+      await applyIssuePatch(issueId, { status: "validating" });
+      const doc = await openDriveComic(fileRef);
+      const pages = doc.pageCount;
+      await applyIssuePatch(issueId, { status: "indexing", pageCount: pages });
+      let cover: string | null = null;
+      try {
+        if (!found.coverAssetId) {
+          await applyIssuePatch(issueId, { status: "generating-thumbnail" });
+          const thumb = await makeCoverThumb(doc, 900);
+          if (thumb) {
+            const blob = await (await fetch(thumb)).blob();
+            cover = await processCoverBlob(blob);
+          }
+        } else {
+          await applyIssuePatch(issueId, { status: "processing" });
+        }
+      } catch {
+        /* cover problems must not fail an otherwise usable file */
+      }
+      doc.dispose();
+      await applyIssuePatch(issueId, {
+        status: "ready",
+        pageCount: pages,
+        coverAssetId: cover,
+      });
+    } catch {
+      try {
+        const fresh = await getCatalog();
+        const target =
+          fresh.issues.find((x) => x.id === hintId) ||
+          fresh.issues.find((x) => x.fileAsset?.externalFileId === fileRef);
+        if (target) await applyIssuePatch(target.id, { status: "failed" });
+      } catch {}
+      setVerdict(
+        "Background processing couldn't read that file (check sharing = “Anyone with the link”). It's still linked — use Retry processing in the Linked files list."
+      );
+    } finally {
+      setProcessingId(null);
+      try {
+        setCatalog(await getCatalog());
+      } catch {}
+    }
+  };
+
   const linkFile = async () => {
     if (!catalog || !validId || !linkIssueId || busy) return;
     setBusy(true);
@@ -2593,16 +2683,14 @@ function DriveManager() {
                 externalFileId: validId,
                 originalFilename: meta?.name || i.issueTitle || "",
                 mimeType: meta?.mimeType || "application/pdf",
+                processingStatus: "pending",
               },
             }
       );
       await persist({ ...catalog, issues: nextIssues });
+      void runProcessing(linkIssueId, validId);
       setVerdict(
-        `Linked to “${target?.issueTitle || "issue"}”. It now appears under Linked files and opens in the reader${
-          isDriveProxyConfigured()
-            ? " via the backend proxy"
-            : " via the public Drive download link"
-        }.`
+        `Linked to “${target?.issueTitle || "issue"}”. It now appears under Linked files, opens in the streaming reader, and is being indexed in the background (page count + cover).`
       );
       setRef("");
       setValidId(null);
@@ -2770,6 +2858,7 @@ function DriveManager() {
           originalFilename:
             meta?.name || newIssueTitle.trim() || titleName,
           mimeType: meta?.mimeType || "application/pdf",
+          processingStatus: "pending",
         },
       };
       await persist({
@@ -2780,6 +2869,7 @@ function DriveManager() {
         volumes: volumesArr,
         issues: [...catalog.issues, issue],
       });
+      void runProcessing(issue.id, validId);
       setVerdict(
         `Created “${titleName}” → “${seriesVal}” #${num} (Published) with the file linked. Find it in the Library — tweak cover/status anytime on the Issues tab. Paste the next file link to add another issue.`
       );
@@ -2800,6 +2890,10 @@ function DriveManager() {
 
   const unlink = async (issueId: string) => {
     if (!catalog || busy) return;
+    const cur = catalog.issues.find((i) => i.id === issueId);
+    if (cur?.fileAsset?.externalFileId) {
+      void evictDriveCache(cur.fileAsset.externalFileId);
+    }
     setBusy(true);
     try {
       const nextIssues = catalog.issues.map((i) =>
@@ -2821,8 +2915,28 @@ function DriveManager() {
         i.fileAsset?.externalFileId,
       name: i.issueTitle,
       filename: i.fileAsset?.originalFilename,
+      status: i.fileAsset?.processingStatus || null,
     }))
     .filter((f) => f.file);
+
+  const STATUS_LABEL: Record<string, string> = {
+    pending: "Pending",
+    validating: "Validating…",
+    indexing: "Indexing…",
+    processing: "Processing…",
+    "generating-thumbnail": "Generating cover…",
+    ready: "Ready",
+    failed: "Failed",
+    skipped: "Skipped",
+  };
+  const pillClass = (st: string | null) =>
+    st === "ready"
+      ? "proc-pill proc-ready"
+      : st === "failed"
+        ? "proc-pill proc-failed"
+        : st && st !== "pending" && st !== "skipped"
+          ? "proc-pill proc-working"
+          : "proc-pill";
 
   return (
     <div>
@@ -2995,7 +3109,7 @@ function DriveManager() {
         <h3 className="dash-sub">Linked files ({files.length})</h3>
         <table className="admin-table">
           <thead>
-            <tr><th>Issue</th><th>Filename</th><th>Drive ID</th><th>Actions</th></tr>
+            <tr><th>Issue</th><th>Filename</th><th>Drive ID</th><th>Status</th><th>Actions</th></tr>
           </thead>
           <tbody>
             {files.map((f) => (
@@ -3004,6 +3118,28 @@ function DriveManager() {
                 <td>{f.filename || "—"}</td>
                 <td className="cell-mono">{f.file}</td>
                 <td>
+                  {f.status ? (
+                    <span className={pillClass(f.status)}>
+                      {STATUS_LABEL[f.status] || f.status}
+                    </span>
+                  ) : (
+                    "—"
+                  )}
+                </td>
+                <td>
+                  {(!f.status || f.status === "pending" || f.status === "failed") && (
+                    <button
+                      className="drive-unlink"
+                      onClick={() => void runProcessing(f.id, f.file || "")}
+                      disabled={!!processingId}
+                      title="Validate the file, index its pages and generate a cover if missing"
+                    >
+                      {f.status === "failed" ? "Retry processing" : "Process file"}
+                    </button>
+                  )}
+                  {processingId === f.id && (
+                    <span className="field-hint"> Processing…</span>
+                  )}
                   <button
                     className="drive-unlink"
                     onClick={() => void unlink(f.id)}
@@ -3018,7 +3154,7 @@ function DriveManager() {
             ))}
             {files.length === 0 && (
               <tr>
-                <td colSpan={4} className="cell-mono">
+                <td colSpan={5} className="cell-mono">
                   No files linked yet. Validate a Drive link above — you can
                   link it to an existing issue or create a new one right here.
                 </td>

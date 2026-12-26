@@ -9,8 +9,9 @@ import {
   addHistory,
   trackActivity,
 } from "../lib/data";
-import { fetchDriveFile, evictDriveCache } from "../lib/drive";
-import { detectComicKind, openComic } from "../lib/loader";
+import { evictDriveCache } from "../lib/drive";
+import { openDriveComic } from "../lib/driveOpen";
+import type { IssueDef } from "../lib/store";
 import { PageCache } from "../lib/pageCache";
 import { ComicDocument } from "../lib/comicSource";
 import Reader from "../components/Reader";
@@ -33,12 +34,14 @@ export default function CatalogReader() {
   const [phase, setPhase] = useState("Retrieving from Google Drive");
   const [progress, setProgress] = useState<{ loaded: number; total?: number } | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [issueInfo, setIssueInfo] = useState<IssueDef | null>(null);
 
   useEffect(() => {
     (async () => {
       const c = await getCatalog();
       setCatalog(c);
       const issue = getIssueById(c, issueId || "");
+      if (issue) setIssueInfo(issue);
       if (!issue) {
         setError("Issue not found.");
         setLoading(false);
@@ -63,10 +66,11 @@ export default function CatalogReader() {
           }
         };
         const fetchAndOpen = async () => {
-          const blob = await fetchDriveFile(rawId, rawName, onP);
           setPhase("Opening the comic…");
-          const kind = await detectComicKind(blob);
-          return openComic(blob, kind);
+          // Streaming open: PDF/CBZ resolve as soon as the document is
+          // indexed and the first pages can render — the rest loads
+          // in the background while the reader already shows the book.
+          return openDriveComic(rawId, { filenameHint: rawName, onProgress: onP });
         };
         let opened: ComicDocument;
         try {
@@ -113,13 +117,49 @@ export default function CatalogReader() {
       ? progress.total
         ? ` — ${mb(progress.loaded)} / ${mb(progress.total)} (${Math.min(100, Math.round((progress.loaded / progress.total) * 100))}%)`
         : progress.loaded > 0
-          ? ` — ${mb(progress.loaded)} downloaded…`
+          ? ` — ${mb(progress.loaded)} retrieved…`
           : ""
       : "";
+    const pct =
+      progress?.total && progress.total > 0
+        ? Math.min(100, Math.round((progress.loaded / progress.total) * 100))
+        : null;
+    const cover =
+      issueInfo?.coverAssetId && /^(https?:|data:image)/i.test(issueInfo.coverAssetId)
+        ? issueInfo.coverAssetId
+        : null;
     return (
-      <div className="page-loading">
-        {phase}
-        {suffix}
+      <div className="book-skeleton-wrap">
+        <button
+          className="back-link book-skeleton-back"
+          onClick={() => navigate(-1)}
+        >
+          <ArrowLeft size={15} /> Library
+        </button>
+        <div
+          className="book-skeleton"
+          role="status"
+          aria-label={`${phase}${suffix}`}
+        >
+          {cover ? (
+            <img className="book-skeleton-cover" src={cover} alt="" />
+          ) : (
+            <div className="book-skeleton-pages">
+              <span className="book-skeleton-page" />
+              <span className="book-skeleton-spine" />
+              <span className="book-skeleton-page" />
+            </div>
+          )}
+        </div>
+        <div className="book-skeleton-status">
+          {phase}
+          {suffix}
+        </div>
+        {pct !== null && (
+          <div className="book-skeleton-bar">
+            <span style={{ width: `${pct}%` }} />
+          </div>
+        )}
       </div>
     );
   }

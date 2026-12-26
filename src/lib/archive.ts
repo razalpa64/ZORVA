@@ -10,6 +10,8 @@ import {
   rasterizeToCanvas,
 } from "./comicSource";
 import { naturalCompare } from "./naturalSort";
+import { openZipRange } from "./zipRange";
+import type { RangeFetcher } from "./rangeFetch";
 
 const MAX_PAGE_DIM = 1800;
 
@@ -114,6 +116,13 @@ async function makeDocument(
       throw err;
     });
     cache.set(index, task);
+    // Bound the decoded-page cache: drop the oldest entry so a long
+    // reading session cannot grow canvas memory without limit. The
+    // PageCache above us keeps the visible/turning pages MRU-safe.
+    if (cache.size > 48) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined && oldest !== index) cache.delete(oldest);
+    }
     return task;
   };
   return {
@@ -136,6 +145,25 @@ export async function openCbz(blob: Blob): Promise<ComicDocument> {
     .sort((a, b) => naturalCompare(a.name, b.name));
   if (!entries.length) throw new Error("No images found in archive.");
   return makeDocument(entries.length, (i) => entries[i].async("uint8array"));
+}
+
+/**
+ * Streaming CBZ over HTTP ranges: fetches the archive tail + central
+ * directory to index entries, then fetches/decompresses only the
+ * pages actually read. First page costs ~100 KB of transfer instead
+ * of the whole archive (when the server honors Range).
+ */
+export async function openCbzRange(fetcher: RangeFetcher): Promise<ComicDocument> {
+  const archive = await openZipRange(fetcher);
+  const order = archive.entries
+    .map((e, i) => i)
+    .filter((i) => !archive.entries[i].isDirectory && isImage(archive.entries[i].name))
+    .sort(
+      (a, b) =>
+        naturalCompare(archive.entries[a].name, archive.entries[b].name) || a - b
+    );
+  if (!order.length) throw new Error("No images found in archive.");
+  return makeDocument(order.length, (i) => archive.getEntryBytes(order[i]));
 }
 
 export async function openCbr(blob: Blob): Promise<ComicDocument> {
