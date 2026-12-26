@@ -118,7 +118,12 @@ There is **no admin button or admin signup anywhere in the public UI**.
    server-side (share files as “Anyone with the link”). Large files
    download as parallel byte-range chunks with a stall watchdog, the
    reader shows live MB/percent progress, and downloaded comics are
-   cached on the device (IndexedDB) so reopening is instant. For large files
+   cached on the device (IndexedDB) so reopening is instant. The
+   function runs in Vercel's Singapore region (`sin1`, see
+   `vercel.json`) to keep latency low from Asia, probes whether Drive
+   honors byte ranges before parallelizing, and CBZ/CBR archives open
+   lazily (pages extract on demand instead of decompressing the
+   whole file up front). For large files
    (>100MB interstitials) add a Google API key as the **server-side**
    Vercel env `DRIVE_API_KEY`, or deploy your own proxy (service-account
    authorized, id validated against `file_assets`) and set

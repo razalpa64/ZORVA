@@ -174,12 +174,22 @@ globalThis.fetch = upstream("ignore");
   );
 }
 
-// Meta: size derived from upstream headers.
+// Meta (range ignored upstream): size from Content-Length, rangeSupported=false.
 {
   const res = await callHandler(`/api/drive?id=${ID28}&meta=1`);
   let j = null;
   try { j = JSON.parse(res.bodyText()); } catch {}
   ok("handler meta size", res.statusCode === 200 && j?.size === 1000 && j?.name === "test.cbr");
+  ok("handler meta range unsupported", j?.rangeSupported === false, JSON.stringify(j));
+}
+
+// Meta (range honored upstream): size from Content-Range total, rangeSupported=true.
+globalThis.fetch = upstream("honor");
+{
+  const res = await callHandler(`/api/drive?id=${ID28}&meta=1`);
+  let j = null;
+  try { j = JSON.parse(res.bodyText()); } catch {}
+  ok("handler meta range honored", res.statusCode === 200 && j?.rangeSupported === true && j?.size === 1000, JSON.stringify(j));
 }
 
 /* ------------------------------------------------ client chunked download (integration) */
