@@ -23,6 +23,7 @@ import type { GenreDef, TitleDef } from "../lib/store";
 import Marquee from "../components/Marquee";
 import Reveal from "../components/Reveal";
 import OpenLocalButton from "../components/OpenLocalButton";
+import Mascot from "../components/Mascot";
 
 interface SectionProps {
   index: number;
@@ -221,7 +222,25 @@ export default function Home() {
           </div>
 
           <Reveal delay={180}>
-            <div className="home-hero-art" aria-hidden={!featured}>
+            <div
+              className="home-hero-art"
+              aria-hidden={!featured}
+              onPointerMove={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                e.currentTarget.style.setProperty(
+                  "--px",
+                  (((e.clientX - r.left) / r.width) - 0.5).toFixed(3)
+                );
+                e.currentTarget.style.setProperty(
+                  "--py",
+                  (((e.clientY - r.top) / r.height) - 0.5).toFixed(3)
+                );
+              }}
+              onPointerLeave={(e) => {
+                e.currentTarget.style.setProperty("--px", "0");
+                e.currentTarget.style.setProperty("--py", "0");
+              }}
+            >
               {featured ? (
                 <>
                   <button
@@ -254,6 +273,13 @@ export default function Home() {
               <span className="sticker st-orange hero-sticker s1">Real page turns</span>
               <span className="sticker st-sky hero-sticker s2">Progress synced</span>
               <span className="sticker st-rose hero-sticker s3">PDF · CBZ · CBR</span>
+              <Mascot variant="sidekick" className="hero-sidekick" />
+              <Mascot
+                variant="hero"
+                className="hero-mascot"
+                bubble="Hi! Pick a panel!"
+                eager
+              />
             </div>
           </Reveal>
         </div>
@@ -261,12 +287,12 @@ export default function Home() {
 
       <Marquee
         items={[
-          "Read it like a book",
-          "Good looks included",
-          "No funny business",
-          "Every page earns its turn",
+          "Pow! Read it like a book",
+          "Bam — real page turns",
+          "Zoom! Your shelf, synced",
+          "Wham! Every page earns its turn",
         ]}
-        ariaLabel="ZORVA — read it like a book, good looks included"
+        ariaLabel="ZORVA — pow, read it like a book; bam, real page turns"
       />
 
       <div className="home-page">
@@ -308,6 +334,7 @@ export default function Home() {
         {publishedTitles.length === 0 && (
           <Reveal>
             <div className="shelf-empty" style={{ marginTop: 8 }}>
+              <Mascot variant="sidekick" className="empty-mascot" />
               <span className="sticker st-sky" style={{ transform: "rotate(-2deg)" }}>
                 The plot thickens
               </span>
@@ -489,6 +516,11 @@ export default function Home() {
         <Reveal className="on-dark">
           <div className="manifesto">
             <Asterisk className="m-star" size={220} strokeWidth={1.4} />
+            <Mascot
+              variant="hero"
+              className="manifesto-mascot"
+              bubble="No dust. All drama."
+            />
             <h2>
               Good looks.
               <br />

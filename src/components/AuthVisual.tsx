@@ -1,5 +1,6 @@
 import { Asterisk, ArrowUpRight } from "lucide-react";
 import Marquee from "./Marquee";
+import Mascot from "./Mascot";
 
 /**
  * Editorial left panel for auth pages: ink-dark slab, massive type,
@@ -37,6 +38,13 @@ export default function AuthVisual({
         </div>
         <blockquote className="auth-quote">{quote}</blockquote>
       </div>
+
+      <Mascot
+        variant="sidekick"
+        className="auth-mascot"
+        bubble="Your shelf is on!"
+        eager
+      />
 
       <div className="auth-visual-foot">
         <Marquee

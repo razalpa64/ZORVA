@@ -9,6 +9,7 @@ import { CoverImage, TitleCard } from "./Home";
 import { IssueCard } from "./CatalogHierarchy";
 import Reveal from "../components/Reveal";
 import OpenLocalButton from "../components/OpenLocalButton";
+import Mascot from "../components/Mascot";
 
 /**
  * The library is the catalog's front door:
@@ -128,6 +129,7 @@ export default function Library() {
               The library<span style={{ color: "var(--accent)" }}>✳</span>
             </h1>
           </div>
+          <Mascot variant="hero" className="library-mascot" />
           <Link to="/" className="back-link">
             <ArrowLeft size={15} /> Home
           </Link>

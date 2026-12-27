@@ -4,7 +4,10 @@ A comic reading room with a real physical-book page-turn engine — curved
 spine, artwork on both sides of every turn, moving shadows — wrapped in an
 editorial, studio-style interface: warm cream paper, hard ink borders,
 massive grotesque type, sticker badges, marquee tickers and scroll-reveal
-motion.
+motion — with a living comic-book layer on top: halftone print textures,
+speech-bubble mascots (original green-screen characters, keyed to
+transparent cutouts and animated in CSS), tilted panel collages, and a
+page-turn wipe on every route change.
 
 **No fake content.** The catalog ships empty. Whatever appears in the
 library is real: published by an admin into Supabase, or opened from your

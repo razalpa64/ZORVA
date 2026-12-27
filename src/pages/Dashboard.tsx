@@ -32,6 +32,7 @@ import { validateEmail, validateUsername, validatePassword } from "../lib/auth";
 import type { TitleDef } from "../lib/store";
 import { TitleCard } from "./Home";
 import type { ReadingPreferences } from "../lib/data";
+import Mascot from "../components/Mascot";
 
 type Tab = "overview" | "library" | "history" | "interests" | "security" | "prefs";
 
@@ -96,6 +97,7 @@ export default function Dashboard() {
           <button className={tab === "prefs" ? "is-on" : ""} onClick={() => setTab("prefs")}><Shield size={16} /> Preferences</button>
           <button className={tab === "security" ? "is-on" : ""} onClick={() => setTab("security")}><Shield size={16} /> Security</button>
         </nav>
+        <Mascot variant="sidekick" className="dash-mascot" />
         <button className="dash-logout" onClick={() => { logout(); navigate("/login"); }}>
           <LogOut size={15} /> Sign out
         </button>
