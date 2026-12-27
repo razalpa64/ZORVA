@@ -2,6 +2,7 @@ import { Link, NavLink, useNavigate } from "react-router-dom";
 import { Asterisk, LogOut, User as UserIcon } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import type { ReadingPreferences } from "../lib/data";
+import Mascot from "./Mascot";
 
 /**
  * Public site chrome for ZORVA.
@@ -77,6 +78,11 @@ export default function Shell({
       <main className="site-main">
         {children}
         <footer className="home-foot" style={{ maxWidth: 1440, marginInline: "auto", paddingInline: 40 }}>
+          <Mascot
+            variant="sidekick"
+            className="foot-mascot"
+            bubble="Your shelf awaits!"
+          />
           <div className="foot-mark" aria-hidden="true">
             Zorva<span style={{ color: "var(--accent)", WebkitTextStroke: "0px" }}>✳</span>
           </div>
